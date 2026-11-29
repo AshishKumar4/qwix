@@ -245,5 +245,53 @@ class QtTest(absltest.TestCase):
     self.assertIsNotNone(grads)
 
 
+  def test_dot_general_forwards_options_it_does_not_implement_unquantized(self):
+    # Options a newer JAX passes to dot_general (`reduction_order`, which its
+    # jnp.dot and jnp.matmul pass) reach JAX where the call is not quantized.
+    class Module(nn.Module):
+      provider: qt.QtProvider
+
+      @nn.compact
+      def __call__(self, x, y):
+        dnums = (((1,), (0,)), ((), ()))
+        return self.provider.dot_general(x, y, dnums, reduction_order=None)
+
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    res = Module(qt.QtProvider([])).apply({}, x, y)
+    self.assertTrue(jnp.array_equal(res, x @ y))
+
+  def test_quantized_dot_general_refuses_a_reduction_order(self):
+    class Module(nn.Module):
+      provider: qt.QtProvider
+
+      @nn.compact
+      def __call__(self, x, y):
+        dnums = (((1,), (0,)), ((), ()))
+        return self.provider.dot_general(x, y, dnums, reduction_order="linear")
+
+    provider = qt.QtProvider([qt.QtRule(weight_qtype=jnp.int8)])
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    with self.assertRaises(NotImplementedError):
+      Module(provider).apply({}, x, y)
+
+  def test_a_quantized_models_jnp_matmul_runs(self):
+    # jnp.matmul passes dot_general its own options, which the intercepted
+    # provider takes, quantizing as it would a plain dot_general.
+    class OpModule(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y):
+        return jnp.matmul(x, y)
+
+    qt_mod = qwix_model.quantize_model(
+        OpModule(), qt.QtProvider([qt.QtRule(weight_qtype=jnp.int8)])
+    )
+    x = jnp.ones((2, 3), dtype=jnp.float32)
+    y = jnp.ones((3, 4), dtype=jnp.float32)
+    self.assertEqual(qt_mod.apply({}, x, y).shape, (2, 4))
+
+
 if __name__ == "__main__":
   absltest.main()

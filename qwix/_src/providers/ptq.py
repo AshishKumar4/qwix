@@ -124,6 +124,7 @@ class PtqProvider(qconfig.QuantizationProvider):
       preferred_element_type: jax.typing.DTypeLike | None = None,
       *,
       out_sharding: jax.sharding.NamedSharding | None = None,
+      **kwargs: Any,
   ) -> jax.Array:
     rule, op_id = self._get_current_rule_and_op_id('dot_general')
     if rule is None or rule.weight_qtype is None:
@@ -134,7 +135,9 @@ class PtqProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           out_sharding=out_sharding,
+          **kwargs,
       )
+    qconfig.check_unsupported_options('PTQ dot_general', kwargs)
 
     get_how_to_quantize = functools.partial(
         dot_general.get_how_to_quantize,
