@@ -316,17 +316,21 @@ class _InterceptionManager:
     if name in self._original_fns:
       return
     obj, attr = _resolve_path(name)
+    # The replacement holds the original itself: another thread may enter it just
+    # before the last interceptor is removed, and _original_fns no longer has the
+    # name by the time it calls through.
     # It's unclear but we cannot return a functools.partial object here,
     # otherwise the test_intercept_class_method will fail.
     replacing_fn = lambda *args, **kwargs: self._on_intercepted_called(
-        name, args, kwargs
+        name, original_fn, args, kwargs
     )
     if attr == "__code__":  # special handling for code objects.
       # Check if we accidentally register different aliases for the same object.
       if aux_data.get(obj.__code__, "fn", None) is not None:  # pytype: disable=attribute-error
         raise ValueError(f"Intercept aliases for the same object: {name}.")
       # _copy_fn is needed because obj will be modified below.
-      self._original_fns[name] = _copy_fn(obj)
+      original_fn = _copy_fn(obj)
+      self._original_fns[name] = original_fn
       setattr(obj, attr, _fn_to_code(replacing_fn))
     else:
       original_fn = getattr(obj, attr)
@@ -358,7 +362,7 @@ class _InterceptionManager:
     else:
       setattr(obj, attr, self._original_fns.pop(name))
 
-  def _on_intercepted_called(self, name: str, args, kwargs):
+  def _on_intercepted_called(self, name: str, original_fn, args, kwargs):
     """Called when an intercepted function is called."""
     # Locate the interceptor to disable and the handler to call.
     this_thread = threading.get_ident()
@@ -379,7 +383,7 @@ class _InterceptionManager:
           break
 
     if interceptor_to_use is None:
-      return self._original_fns[name](*args, **kwargs)
+      return original_fn(*args, **kwargs)
     try:
       return interceptor_to_use[1][name](*args, **kwargs)
     finally:

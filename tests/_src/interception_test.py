@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import threading
+import types
 from absl.testing import absltest
 import jax
 from jax import numpy as jnp
@@ -399,6 +400,33 @@ class InterceptionTest(absltest.TestCase):
     self.assertEqual(jax.lax.sin(0.0), 1.0)
     interception.interception_manager.deactivate_interceptor(i_code)
     self.assertEqual(jax.lax.sin(0.0), 0.0)
+
+  def test_a_replaced_function_entered_as_the_interception_ends(self):
+    # Another thread has entered the replaced function, whose attribute or code it
+    # read while the interception was on, and calls through once it is off.
+    entered = {}
+
+    def enter():
+      entered["attribute"] = jax.numpy.sin
+      entered["code"] = types.FunctionType(
+          jax.lax.sin.__code__, jax.lax.sin.__globals__
+      )
+
+    interceptor = interception.Interceptor(
+        mapping={
+            "jax.numpy.sin": lambda x: x + 1,
+            "jax.lax.sin.__code__": lambda x: x + 1,
+        },
+        id=1,
+    )
+    interception.interception_manager.activate_interceptor(interceptor)
+    other = threading.Thread(target=enter)
+    other.start()
+    other.join()
+    interception.interception_manager.deactivate_interceptor(interceptor)
+    self.assertIsNot(entered["attribute"], jax.numpy.sin)
+    self.assertEqual(entered["attribute"](0.0), 0.0)
+    self.assertEqual(entered["code"](0.0), 0.0)
 
 
 if __name__ == "__main__":
