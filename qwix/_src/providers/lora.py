@@ -235,6 +235,10 @@ class LoraProvider(ptq.PtqProvider):
       raise ValueError('Only one of rules and kwargs should be provided.')
     super().__init__(rules=rules, disable_jit=disable_jit)
 
+  def _dispatch_options(self):
+    """Its ops read its rules (each its rank and scale) alone, as PTQ's do."""
+    return ptq._ptq_options(self)  # pylint: disable=protected-access
+
   def dot_general(
       self,
       lhs: jax.Array,

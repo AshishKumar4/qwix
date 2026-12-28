@@ -207,13 +207,22 @@ class QuantizationProvider:
     """What decides the ops this provider's interception gives, stated.
 
     Its kind (its class's qualified name: what it does with the ops its rules
-    match) and its rules. A subclass whose intercept map reads options of its
-    own states them too; one holding what it cannot state (arrays) answers
-    None.
+    match), its rules and the options its ops read beside them
+    (`_dispatch_options`), where its own class states them: a class opts in
+    by defining `_dispatch_options` itself, never by inheriting it, so a
+    subclass whose intercept map is its own states none. None where it states
+    none, or its options cannot be (routines injected, arrays held).
     """
-    return f'{type(self).__module__}.{type(self).__qualname__}', tuple(
-        self._rules
-    )
+    own = type(self).__dict__.get('_dispatch_options')
+    options = None if own is None else own(self)
+    if options is None:
+      return None
+    kind = f'{type(self).__module__}.{type(self).__qualname__}'
+    return kind, tuple(self._rules), options
+
+  def _dispatch_options(self) -> tuple[Any, ...] | None:
+    """The base provider's options its ops read: none (it leaves them)."""
+    return ()
 
   def _active_rules(self) -> tuple[Any, ...]:
     """Its dispatch key, then the next active providers' (`active_rules`)."""

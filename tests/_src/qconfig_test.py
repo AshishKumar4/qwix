@@ -194,6 +194,15 @@ class QconfigTest(absltest.TestCase):
         plain.dispatch_key(), odml.OdmlQatProvider([rule]).dispatch_key()
     )
     self.assertNotEqual(plain.dispatch_key(), ranged.dispatch_key())
+    # Injected routines, or a subclass not opting in, state none.
+    injected = ptq.PtqProvider([rule], _einsum_fn=lambda *a, **k: None)
+    self.assertIsNone(injected.dispatch_key())
+    self.assertIsNotNone(ptq.PtqProvider([rule]).dispatch_key())
+
+    class Own(ptq.PtqProvider):
+      pass
+
+    self.assertIsNone(Own([rule]).dispatch_key())
 
   def test_all_rules_used(self):
     rules = [

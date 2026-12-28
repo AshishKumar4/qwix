@@ -66,6 +66,10 @@ class QtRule(qconfig.QuantizationRule):
 class QtProvider(qconfig.QuantizationProvider):
   """Quantization provider for Quantized Training (QT)."""
 
+  def _dispatch_options(self) -> tuple[Any, ...]:
+    """Its ops read its rules alone (`dispatch_key`)."""
+    return ()
+
   def _init_rule(self, rule: qconfig.QuantizationRule) -> QtRule:
     rule = super()._init_rule(rule)
     if not isinstance(rule, QtRule):

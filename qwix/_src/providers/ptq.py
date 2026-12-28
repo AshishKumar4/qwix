@@ -80,6 +80,18 @@ class WithAux(Generic[ArrayTypeVar]):
 nnx.register_data_type(WithAux)
 
 
+def _ptq_options(provider) -> tuple[()] | None:  # pylint: disable=protected-access
+  """A PTQ provider's options its ops read: none where its routines are the
+  module's own, None where any is injected."""
+  routines = (
+      (provider._qarray_module, qarray),
+      (provider._dot_general_fn, dot_general.dot_general),
+      (provider._einsum_fn, einsum.einsum),
+      (provider._conv_general_dilated_fn, conv_general.conv_general_dilated),
+  )
+  return () if all(given is own for given, own in routines) else None
+
+
 class PtqProvider(qconfig.QuantizationProvider):
   """Quantization provider for PTQ.
 
@@ -114,6 +126,11 @@ class PtqProvider(qconfig.QuantizationProvider):
     self._dot_general_fn = _dot_general_fn
     self._einsum_fn = _einsum_fn
     self._conv_general_dilated_fn = _conv_general_dilated_fn
+
+  def _dispatch_options(self) -> tuple[Any, ...] | None:
+    """Its ops read its rules alone where its routines are its own; None where
+    any is injected (`dispatch_key`)."""
+    return _ptq_options(self)
 
   def dot_general(
       self,
