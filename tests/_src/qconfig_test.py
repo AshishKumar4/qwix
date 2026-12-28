@@ -131,6 +131,55 @@ class QconfigTest(absltest.TestCase):
     self.assertEqual([r.module_path for r in unused], ['other'])
     self.assertIsNone(qconfig.get_rule_at('dot_general', ('other',)))
 
+  def test_active_rules_state_each_providers_rules_in_fallthrough_order(self):
+    """`active_rules` gives each active provider's rules, in the order a query
+    falls through them: the first rule among them matching a module is the one
+    `get_current_rule` takes there; () where none intercepts."""
+    import re  # pylint: disable=g-import-not-at-top
+    from flax import linen as nn  # pylint: disable=g-import-not-at-top
+    from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
+
+    seen = []
+
+    class Child(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        path = '/'.join(qconfig.current_module_path())
+        stack = qconfig.active_rules()
+        first = next(
+            rule
+            for rules in stack
+            for rule in rules
+            if re.fullmatch(rule.module_path, path)
+        )
+        seen.append((stack, first, qconfig.get_current_rule('dot_general')))
+        return x
+
+    inner = qconfig.QuantizationRule(
+        module_path='.*', weight_qtype=jnp.int8, act_qtype=jnp.int8
+    )
+    child = qwix_model.quantize_model(Child(), qt.QtProvider([inner]))
+
+    class Parent(nn.Module):
+      child: nn.Module
+
+      @nn.compact
+      def __call__(self, x):
+        return self.child(x)
+
+    outer = qconfig.QuantizationRule(module_path='child', weight_qtype=jnp.int4)
+    parent = qwix_model.quantize_model(Parent(child), qt.QtProvider([outer]))
+    parent.init(jax.random.key(0), jnp.ones((1, 4)))
+    self.assertNotEmpty(seen)
+    stack, first, taken = seen[-1]
+    self.assertEqual(
+        sorted(tuple(r.module_path for r in rules) for rules in stack),
+        [('.*',), ('child',)],
+    )
+    self.assertIs(first, taken)
+    self.assertEqual(qconfig.active_rules(), ())
+
   def test_all_rules_used(self):
     rules = [
         qconfig.QuantizationRule(

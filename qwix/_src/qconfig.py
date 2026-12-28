@@ -110,6 +110,16 @@ def get_rule_at(
   return None
 
 
+def active_rules() -> tuple[tuple[QuantizationRule, ...], ...]:
+  """Returns the active providers' rules, each provider's in turn.
+
+  In the order a query falls through them (`get_current_rule`,
+  `get_rule_at`), or () where none intercepts: what decides every rule a
+  module's ops take within them, whichever providers they are.
+  """
+  return ()
+
+
 def current_module_path() -> tuple[str, ...]:
   """Returns the current module's path as providers match rules against it."""
   return tuple(map(str, flax_util.get_current_module_path()))
@@ -191,6 +201,10 @@ class QuantizationProvider:
       return self._rules[idx]
     return get_rule_at(op_name, module_path)
 
+  def _active_rules(self) -> tuple[tuple[QuantizationRule, ...], ...]:
+    """Its rules, then the next active providers' (`active_rules`)."""
+    return (tuple(self._rules), *active_rules())
+
   def _current_rule(self, op_name: str) -> QuantizationRule | None:
     """This provider's rule for `op_name` at the current module, else the next active provider's.
 
@@ -207,6 +221,7 @@ class QuantizationProvider:
     intercept_map = {
         'qwix._src.qconfig.get_current_rule': self._current_rule,
         'qwix._src.qconfig.get_rule_at': self._rule_at,
+        'qwix._src.qconfig.active_rules': self._active_rules,
     }
     if interception.has_attribute('jax.experimental.pallas.pallas_call'):
       # 1. Disable interceptions during the pallas_call factory setup.
