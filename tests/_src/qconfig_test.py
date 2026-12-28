@@ -149,7 +149,7 @@ class QconfigTest(absltest.TestCase):
         stack = qconfig.active_rules()
         first = next(
             rule
-            for _, rules in stack
+            for _, rules, _ in stack
             for rule in rules
             if re.fullmatch(rule.module_path, path)
         )
@@ -174,11 +174,11 @@ class QconfigTest(absltest.TestCase):
     self.assertNotEmpty(seen)
     stack, first, taken = seen[-1]
     self.assertEqual(
-        sorted(tuple(r.module_path for r in rules) for _, rules in stack),
+        sorted(tuple(r.module_path for r in rules) for _, rules, _ in stack),
         [('.*',), ('child',)],
     )
     kind = f'{qt.QtProvider.__module__}.{qt.QtProvider.__qualname__}'
-    self.assertEqual([k for k, _ in stack], [kind, kind])
+    self.assertEqual([k for k, _, _ in stack], [kind, kind])
     self.assertIs(first, taken)
     self.assertEqual(qconfig.active_rules(), ())
 
