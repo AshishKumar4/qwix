@@ -110,12 +110,14 @@ def get_rule_at(
   return None
 
 
-def active_rules() -> tuple[tuple[QuantizationRule, ...], ...]:
-  """Returns the active providers' rules, each provider's in turn.
+def active_rules() -> tuple[tuple[str, tuple[QuantizationRule, ...]], ...]:
+  """Returns each active provider's kind and rules, each provider in turn.
 
-  In the order a query falls through them (`get_current_rule`,
-  `get_rule_at`), or () where none intercepts: what decides every rule a
-  module's ops take within them, whichever providers they are.
+  Its kind its class's qualified name (`module.QualName`: what it does with
+  the ops its rules match, a subclass's intercept map its own), then its
+  rules; in the order a query falls through them (`get_current_rule`,
+  `get_rule_at`), or () where none intercepts: what decides every op a
+  module's products take within them, whichever provider objects they are.
   """
   return ()
 
@@ -201,9 +203,12 @@ class QuantizationProvider:
       return self._rules[idx]
     return get_rule_at(op_name, module_path)
 
-  def _active_rules(self) -> tuple[tuple[QuantizationRule, ...], ...]:
-    """Its rules, then the next active providers' (`active_rules`)."""
-    return (tuple(self._rules), *active_rules())
+  def _active_rules(
+      self,
+  ) -> tuple[tuple[str, tuple[QuantizationRule, ...]], ...]:
+    """Its kind and rules, then the next active providers' (`active_rules`)."""
+    kind = f'{type(self).__module__}.{type(self).__qualname__}'
+    return ((kind, tuple(self._rules)), *active_rules())
 
   def _current_rule(self, op_name: str) -> QuantizationRule | None:
     """This provider's rule for `op_name` at the current module, else the next active provider's.
