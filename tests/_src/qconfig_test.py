@@ -182,6 +182,19 @@ class QconfigTest(absltest.TestCase):
     self.assertIs(first, taken)
     self.assertEqual(qconfig.active_rules(), ())
 
+  def test_dispatch_key_states_a_providers_own_options(self):
+    """Providers of one kind and rules, the options their ops read apart,
+    state apart; alike, alike."""
+    from qwix._src.providers import odml  # pylint: disable=g-import-not-at-top
+
+    rule = qconfig.QuantizationRule(module_path='.*', weight_qtype=jnp.int8)
+    plain = odml.OdmlQatProvider([rule])
+    ranged = odml.OdmlQatProvider([rule], fixed_range_for_inputs=(0.0, 1.0))
+    self.assertEqual(
+        plain.dispatch_key(), odml.OdmlQatProvider([rule]).dispatch_key()
+    )
+    self.assertNotEqual(plain.dispatch_key(), ranged.dispatch_key())
+
   def test_all_rules_used(self):
     rules = [
         qconfig.QuantizationRule(

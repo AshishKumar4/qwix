@@ -99,6 +99,7 @@ class OdmlQatProvider(qconfig.QuantizationProvider):
     self._fixed_range_for_inputs = fixed_range_for_inputs
     self._fixed_range_for_outputs = fixed_range_for_outputs
     self._strict = strict
+    self._disable_per_channel_weights = disable_per_channel_weights
     self._ops = odml_ops.get_all_ops()
 
     # Only these contraction ops support toggling channelwise weight
@@ -327,6 +328,16 @@ class OdmlQatProvider(qconfig.QuantizationProvider):
 
     return aggregator.get_calibration(quant_stat.value, calibration)
 
+  def dispatch_key(self):
+    """Its kind and rules, and the options its ops read beside them."""
+    return (
+        *super().dispatch_key(),
+        self._disable_per_channel_weights,
+        self._fixed_range_for_inputs,
+        self._fixed_range_for_outputs,
+        self._strict,
+    )
+
 
 class OdmlConversionProvider(OdmlQatProvider):
   """Quantization provider for ODML conversion.
@@ -370,8 +381,13 @@ class OdmlConversionProvider(OdmlQatProvider):
   ):
     super().__init__(rules, **kwargs)
     # Store params and quant_stats statically so they won't become tracers.
+    # Arrays: its dispatch key states none (`dispatch_key`).
     self._flatten_params = flax.traverse_util.flatten_dict(params)
     self._quant_stats = quant_stats
+
+  def dispatch_key(self):
+    """None: the params and quant stats its ops read are arrays."""
+    return None
 
   def get_intercept_map(self):
     intercept_map = super().get_intercept_map()

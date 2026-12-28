@@ -110,14 +110,14 @@ def get_rule_at(
   return None
 
 
-def active_rules() -> tuple[tuple[str, tuple[QuantizationRule, ...]], ...]:
-  """Returns each active provider's kind and rules, each provider in turn.
+def active_rules() -> tuple[Any, ...]:
+  """Returns each active provider's dispatch key, each provider in turn.
 
-  Its kind its class's qualified name (`module.QualName`: what it does with
-  the ops its rules match, a subclass's intercept map its own), then its
-  rules; in the order a query falls through them (`get_current_rule`,
-  `get_rule_at`), or () where none intercepts: what decides every op a
-  module's products take within them, whichever provider objects they are.
+  `QuantizationProvider.dispatch_key`: its kind and rules, and any options
+  of its own its interception reads, or None where it states none; in the
+  order a query falls through them (`get_current_rule`, `get_rule_at`), or ()
+  where none intercepts: what decides every op a module's products take
+  within them, whichever provider objects they are.
   """
   return ()
 
@@ -203,12 +203,21 @@ class QuantizationProvider:
       return self._rules[idx]
     return get_rule_at(op_name, module_path)
 
-  def _active_rules(
-      self,
-  ) -> tuple[tuple[str, tuple[QuantizationRule, ...]], ...]:
-    """Its kind and rules, then the next active providers' (`active_rules`)."""
-    kind = f'{type(self).__module__}.{type(self).__qualname__}'
-    return ((kind, tuple(self._rules)), *active_rules())
+  def dispatch_key(self) -> Any:
+    """What decides the ops this provider's interception gives, stated.
+
+    Its kind (its class's qualified name: what it does with the ops its rules
+    match) and its rules. A subclass whose intercept map reads options of its
+    own states them too; one holding what it cannot state (arrays) answers
+    None.
+    """
+    return f'{type(self).__module__}.{type(self).__qualname__}', tuple(
+        self._rules
+    )
+
+  def _active_rules(self) -> tuple[Any, ...]:
+    """Its dispatch key, then the next active providers' (`active_rules`)."""
+    return (self.dispatch_key(), *active_rules())
 
   def _current_rule(self, op_name: str) -> QuantizationRule | None:
     """This provider's rule for `op_name` at the current module, else the next active provider's.
