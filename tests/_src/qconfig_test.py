@@ -82,14 +82,15 @@ class QconfigTest(absltest.TestCase):
 
   def test_rule_at_reads_a_named_modules_rule_counting_no_match(self):
     """`get_rule_at` answers the rule at the module path it names, whichever
-    module is current, and counts no rule match; `current_module_path` is the
-    path the providers match rules against."""
+    module is current, through the providers' precedence (an outer provider
+    matching none of a path leaves it to the one nested under it), and counts
+    no rule match; `current_module_path` is the path providers match against."""
     from flax import linen as nn  # pylint: disable=g-import-not-at-top
     from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
 
     seen = []
 
-    class Inner(nn.Module):
+    class Child(nn.Module):
 
       @nn.compact
       def __call__(self, x):
@@ -101,26 +102,34 @@ class QconfigTest(absltest.TestCase):
         ))
         return x
 
-    class Outer(nn.Module):
+    inner = qconfig.QuantizationRule(
+        module_path='.*', weight_qtype=jnp.int8, act_qtype=jnp.int8
+    )
+    child = qwix_model.quantize_model(Child(), qt.QtProvider([inner]))
+
+    class Parent(nn.Module):
+      child: nn.Module
 
       @nn.compact
       def __call__(self, x):
-        return Inner(name='inner')(x)
+        return self.child(x)
 
-    rule = qconfig.QuantizationRule(
-        module_path='inner', weight_qtype=jnp.int8, act_qtype=jnp.int8
-    )
-    provider = qt.QtProvider([rule])
-    model = qwix_model.quantize_model(Outer(), provider)
-    model.init(jax.random.key(0), jnp.ones((1, 4)))
+    other = qconfig.QuantizationRule(module_path='other', weight_qtype=jnp.int4)
+    provider = qt.QtProvider([other])
+    parent = qwix_model.quantize_model(Parent(child), provider)
+    parent.init(jax.random.key(0), jnp.ones((1, 4)))
     self.assertNotEmpty(seen)
     path, here, elsewhere = seen[-1]
-    self.assertEqual(path, ('inner',))
-    self.assertEqual((here.module_path, here.weight_qtype), ('inner', jnp.int8))
-    self.assertIsNone(elsewhere)
+    self.assertEqual(path, ('child',))
+    # The outer provider matches no `child`: the nested one's rule answers.
+    self.assertEqual((here.module_path, here.weight_qtype), ('.*', jnp.int8))
+    # The outer provider's own rule answers at the path it matches.
+    self.assertEqual(
+        (elsewhere.module_path, elsewhere.weight_qtype), ('other', jnp.int4)
+    )
     unused = provider.get_unused_rules()
-    self.assertEqual([r.module_path for r in unused], ['inner'])
-    self.assertIsNone(qconfig.get_rule_at('dot_general', ('inner',)))
+    self.assertEqual([r.module_path for r in unused], ['other'])
+    self.assertIsNone(qconfig.get_rule_at('dot_general', ('other',)))
 
   def test_all_rules_used(self):
     rules = [
