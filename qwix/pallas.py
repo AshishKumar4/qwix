@@ -43,6 +43,8 @@ __all__ = [
     'quantize',
     'dequantize',
     'get_current_rule',
+    'get_rule_at',
+    'current_module_path',
     'pallas_call',
     'dot_general',
     'dot',
@@ -57,6 +59,8 @@ dequantize = qarray.dequantize
 
 # APIs for quantizing Pallas kernels.
 get_current_rule = qconfig.get_current_rule
+get_rule_at = qconfig.get_rule_at
+current_module_path = qconfig.current_module_path
 pallas_call = pallas.pallas_call
 
 # Use loop-based implementations for Pallas kernels.

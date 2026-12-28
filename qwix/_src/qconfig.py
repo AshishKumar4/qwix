@@ -98,6 +98,23 @@ def get_current_rule(op_name: str) -> QuantizationRule | None:
   return None
 
 
+def get_rule_at(
+    op_name: str, module_path: tuple[str, ...]
+) -> QuantizationRule | None:
+  """Returns the rule the active providers take for `op_name` at `module_path`.
+
+  Read only: no rule match counted, no op id taken, whichever module is
+  current. None where no provider intercepts or none matches.
+  """
+  del op_name, module_path
+  return None
+
+
+def current_module_path() -> tuple[str, ...]:
+  """Returns the current module's path as providers match rules against it."""
+  return tuple(map(str, flax_util.get_current_module_path()))
+
+
 def check_unsupported_options(op: str, options: dict[str, Any]) -> None:
   """Raises if `options` sets an option that a quantized op must not ignore.
 
@@ -153,6 +170,27 @@ class QuantizationProvider:
       rule = dataclasses.replace(rule, act_calibration_method='absmax')
     return rule
 
+  def _rule_index(self, op_name: str, module_path: str) -> int | None:
+    """The index of its first rule for `op_name` at `module_path`, if any."""
+    for idx, rule in enumerate(self._rules):
+      if re.fullmatch(rule.module_path, module_path) and (
+          not rule.op_names or op_name in rule.op_names
+      ):
+        return idx
+    return None
+
+  def _rule_at(
+      self, op_name: str, module_path: tuple[str, ...]
+  ) -> QuantizationRule | None:
+    """This provider's rule for `op_name` at `module_path`, else the next one's.
+
+    Read only, as `get_rule_at` is: no rule match counted, no op id taken.
+    """
+    idx = self._rule_index(op_name, '/'.join(map(str, module_path)))
+    if idx is not None:
+      return self._rules[idx]
+    return get_rule_at(op_name, module_path)
+
   def _current_rule(self, op_name: str) -> QuantizationRule | None:
     """This provider's rule for `op_name` at the current module, else the next active provider's.
 
@@ -168,6 +206,7 @@ class QuantizationProvider:
     # Common functions that are intercepted by all quantization providers.
     intercept_map = {
         'qwix._src.qconfig.get_current_rule': self._current_rule,
+        'qwix._src.qconfig.get_rule_at': self._rule_at,
     }
     if interception.has_attribute('jax.experimental.pallas.pallas_call'):
       # 1. Disable interceptions during the pallas_call factory setup.
@@ -235,13 +274,7 @@ class QuantizationProvider:
     """
     # Lookup the rule.
     module_path = '/'.join(map(str, flax_util.get_current_module_path()))
-    rule_idx = None
-    for idx, rule in enumerate(self._rules):
-      if re.fullmatch(rule.module_path, module_path) and (
-          not rule.op_names or op_name in rule.op_names
-      ):
-        rule_idx = idx
-        break
+    rule_idx = self._rule_index(op_name, module_path)
     rule = self._rules[rule_idx] if rule_idx is not None else None
     if rule_idx is not None:
       self._rule_matches[rule_idx] += 1

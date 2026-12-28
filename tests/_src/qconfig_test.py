@@ -80,6 +80,48 @@ class QconfigTest(absltest.TestCase):
     self.assertEqual(seen[-1].weight_qtype, jnp.int8)
     self.assertEqual(seen[-1].module_path, '.*')
 
+  def test_rule_at_reads_a_named_modules_rule_counting_no_match(self):
+    """`get_rule_at` answers the rule at the module path it names, whichever
+    module is current, and counts no rule match; `current_module_path` is the
+    path the providers match rules against."""
+    from flax import linen as nn  # pylint: disable=g-import-not-at-top
+    from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
+
+    seen = []
+
+    class Inner(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        path = qconfig.current_module_path()
+        seen.append((
+            path,
+            qconfig.get_rule_at('dot_general', path),
+            qconfig.get_rule_at('dot_general', ('other',)),
+        ))
+        return x
+
+    class Outer(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        return Inner(name='inner')(x)
+
+    rule = qconfig.QuantizationRule(
+        module_path='inner', weight_qtype=jnp.int8, act_qtype=jnp.int8
+    )
+    provider = qt.QtProvider([rule])
+    model = qwix_model.quantize_model(Outer(), provider)
+    model.init(jax.random.key(0), jnp.ones((1, 4)))
+    self.assertNotEmpty(seen)
+    path, here, elsewhere = seen[-1]
+    self.assertEqual(path, ('inner',))
+    self.assertEqual((here.module_path, here.weight_qtype), ('inner', jnp.int8))
+    self.assertIsNone(elsewhere)
+    unused = provider.get_unused_rules()
+    self.assertEqual([r.module_path for r in unused], ['inner'])
+    self.assertIsNone(qconfig.get_rule_at('dot_general', ('inner',)))
+
   def test_all_rules_used(self):
     rules = [
         qconfig.QuantizationRule(
