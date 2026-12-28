@@ -125,6 +125,33 @@ class InterceptionTest(absltest.TestCase):
       # Because func2 is intercepted, the interception of func1 is not applied.
       self.assertEqual(func2(0), 1011.0)
 
+  def test_active_interception_token_names_each_scope(self):
+    seen = []
+
+    def inner(x):
+      seen.append(interception.active_interception_token())
+      return x
+
+    def outer(x):
+      seen.append(interception.active_interception_token())
+      return wrapped_inner(x)
+
+    wrapped_inner = interception.wrap_func_intercepted(
+        inner,
+        lambda: interception.Interceptor(mapping={"jax.numpy.cos": lambda v: v}, id=21),
+        disable_jit=True,
+    )
+    wrapped_outer = interception.wrap_func_intercepted(
+        outer,
+        lambda: interception.Interceptor(mapping={"jax.numpy.sin": lambda v: v}, id=20),
+        disable_jit=True,
+    )
+    self.assertIsNone(interception.active_interception_token())
+    wrapped_outer(0)
+    # The outer provider's scope, then a nested one entered within it.
+    self.assertEqual(seen, [(20,), (20, 21)])
+    self.assertIsNone(interception.active_interception_token())
+
   def test_interception_thread_local(self):
     # Interception is thread-local.
     lock1 = threading.Lock()
