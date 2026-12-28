@@ -238,16 +238,18 @@ class _InterceptionManager:
       return (this_thread, interceptor.id) in self._intercepted_threads
 
   def active_ids(self) -> tuple[int, ...] | None:
-    """Returns the ids of the interceptors enabled for the current thread.
+    """Returns the ids of the interceptors activated on the current thread.
 
-    In the order they were activated, or None where none is.
+    In the order they were activated, or None where none is: whether each is
+    enabled for dispatch at the moment (an interceptor disables itself while
+    its replacement runs, and around Pallas) changes nothing.
     """
     this_thread = threading.get_ident()
     with self._lock:
       ids = tuple(
           iid
-          for (thread, iid), enabled in self._intercepted_threads.items()
-          if thread == this_thread and enabled
+          for thread, iid in self._intercepted_threads
+          if thread == this_thread
       )
     return ids or None
 
@@ -431,9 +433,11 @@ interception_manager = _InterceptionManager()
 def active_interception_token() -> tuple[int, ...] | None:
   """Returns a token naming the interceptions active on the current thread.
 
-  The ids of its enabled interceptors in activation order, or None where none
-  is: equal tokens are one interception scope, and a provider's method entered
-  or left within it changes the token, whatever rules the providers answer.
+  The ids of its activated interceptors in activation order, or None where
+  none is: equal tokens are one interception scope, a provider's method
+  entered or left within it changes the token, whatever rules the providers
+  answer, and a replacement running within the scope (its interceptor disabled
+  for dispatch meanwhile) reads the same token.
   """
   return interception_manager.active_ids()
 

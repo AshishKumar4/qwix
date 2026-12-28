@@ -138,18 +138,27 @@ class InterceptionTest(absltest.TestCase):
 
     wrapped_inner = interception.wrap_func_intercepted(
         inner,
-        lambda: interception.Interceptor(mapping={"jax.numpy.cos": lambda v: v}, id=21),
+        lambda: interception.Interceptor(
+            mapping={"jax.numpy.cos": lambda v: v}, id=21
+        ),
         disable_jit=True,
     )
+    def replaced_sin(v):
+      seen.append(interception.active_interception_token())
+      return v
+
     wrapped_outer = interception.wrap_func_intercepted(
-        outer,
-        lambda: interception.Interceptor(mapping={"jax.numpy.sin": lambda v: v}, id=20),
+        lambda x: outer(jnp.sin(x)),
+        lambda: interception.Interceptor(
+            mapping={"jax.numpy.sin": replaced_sin}, id=20
+        ),
         disable_jit=True,
     )
     self.assertIsNone(interception.active_interception_token())
     wrapped_outer(0)
-    # The outer provider's scope, then a nested one entered within it.
-    self.assertEqual(seen, [(20,), (20, 21)])
+    # The outer provider's scope within its own replacement (disabled for
+    # dispatch as it runs) and its method, then a nested one entered within it.
+    self.assertEqual(seen, [(20,), (20,), (20, 21)])
     self.assertIsNone(interception.active_interception_token())
 
   def test_interception_thread_local(self):
