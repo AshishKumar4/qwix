@@ -134,8 +134,9 @@ class QconfigTest(absltest.TestCase):
   def test_a_module_roots_identity_tells_a_model_applied_afresh_apart(self):
     """`current_module_root` is one identity for a model and its submodules,
     another for a model applied afresh within one's call, though both count
-    their paths from () alike; the root an nnx model's modules were given as
-    it was quantized; None outside every module."""
+    their paths from () alike; the quantized nnx model whose call is innermost,
+    a clone or a graph merged again called within the original's its own; None
+    outside every module."""
     from flax import linen as nn  # pylint: disable=g-import-not-at-top
 
     seen = {}
@@ -173,7 +174,8 @@ class QconfigTest(absltest.TestCase):
     self.assertIsNot(fresh, outer)
     self.assertIsNone(qconfig.current_module_root())
 
-    roots = []
+    seen.clear()
+    nested = []
 
     class Tracked(nnx.Module):
 
@@ -181,17 +183,22 @@ class QconfigTest(absltest.TestCase):
         self.lin = nnx.Linear(4, 4, rngs=rngs)
 
       def __call__(self, x):
-        roots.append(qconfig.current_module_root())
-        return self.lin(x)
+        seen[id(self)] = qconfig.current_module_root()
+        y = self.lin(x)
+        return nested.pop()(y) if nested else y
 
     rule = qconfig.QuantizationRule(module_path='.*', weight_qtype=jnp.int8)
-    first, second = (
-        qwix_model.quantize_model(
-            Tracked(nnx.Rngs(0)), ptq.PtqProvider([rule]), jnp.ones((1, 4)))
-        for _ in range(2))
-    self.assertIs(first.qwix_root, first.lin.qwix_root)
-    self.assertIsNot(first.qwix_root, second.qwix_root)
-    self.assertEqual(roots, [first.qwix_root, second.qwix_root])
+    quantized = qwix_model.quantize_model(
+        Tracked(nnx.Rngs(0)), ptq.PtqProvider([rule]), jnp.ones((1, 4)))
+    cloned = nnx.clone(quantized)
+    merged = nnx.merge(*nnx.split(quantized))
+    # A clone and a graph merged again, each called within the original's call.
+    seen.clear()
+    nested.extend([merged, cloned])
+    quantized(jnp.ones((1, 4)))
+    for each in (quantized, cloned, merged):
+      self.assertIs(seen[id(each)], each)
+    self.assertIsNone(qconfig.current_module_root())
 
   def test_active_rules_state_each_providers_rules_in_fallthrough_order(self):
     """`active_rules` gives each active provider's rules, in the order a query

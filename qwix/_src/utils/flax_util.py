@@ -13,7 +13,9 @@
 # limitations under the License.
 """Utility functions to work with Flax linen and nnx modules."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import inspect
@@ -75,25 +77,38 @@ def get_current_module() -> nn.Module | nnx.Module:
   return module
 
 
-class ModuleRoot:
-  """The root of one nnx model's module tree, as `quantize_model` set it."""
+_NNX_ROOT: contextvars.ContextVar[nnx.Module | None] = contextvars.ContextVar(
+    'qwix_nnx_root', default=None
+)
+"""The quantized nnx model whose call is innermost on this thread (`nnx_root`):
+the root its modules' paths (`qwix_path`) count from."""
 
-  __slots__ = ()
+
+@contextlib.contextmanager
+def nnx_root(model: nnx.Module) -> Iterator[None]:
+  """Within the block, `model`, a quantized nnx model being called, is the root
+  of the current nnx module's tree: the model object called, a clone or a
+  graph merged again its own root, whatever metadata its modules carry."""
+  token = _NNX_ROOT.set(model)
+  try:
+    yield
+  finally:
+    _NNX_ROOT.reset(token)
 
 
 def get_current_module_root() -> Any:
   """Returns the root of the current module's tree, or None outside a module.
 
-  The root scope a linen module is bound in, or the root an nnx model's
-  modules were given as `quantize_model` quantized it (`ModuleRoot`): an
-  identity alone, equal for two modules whose paths count from one root.
+  The root scope a linen module is bound in, or the quantized nnx model whose
+  call is innermost (`nnx_root`): an identity alone, the same for two modules
+  whose paths count from one root.
   """
   module = _current_module()
   match module:
     case nn.Module():
       return None if module.scope is None else module.scope.root
     case nnx.Module():
-      return getattr(module, 'qwix_root', None)
+      return _NNX_ROOT.get()
   return None
 
 

@@ -202,12 +202,14 @@ def quantize_nnx_model(
   # and the update the class of the model.
   new_fields = {
       "_unquantized_type": model_class,
-      call_method: _apply_interceptors(
-          getattr(model_class, call_method),
-          provider,
-          output_transform=functools.partial(
-              _output_transform_nnx, provider, call_method
-          ),
+      call_method: _rooted(
+          _apply_interceptors(
+              getattr(model_class, call_method),
+              provider,
+              output_transform=functools.partial(
+                  _output_transform_nnx, provider, call_method
+              ),
+          )
       ),
   }
   model.__class__ = type(model_class.__name__, (model_class,), new_fields)
@@ -217,12 +219,9 @@ def quantize_nnx_model(
     raise ValueError("Rngs must be an nnx.Rngs instance.")
 
   # Unlike linen module, nnx module does not have scope or path attribute, we
-  # need to iterate over all modules and set the path for them, and the root
-  # their paths count from.
-  root = flax_util.ModuleRoot()
+  # need to iterate over all modules and set the path for them.
   for path, module in model.iter_modules():
     module.qwix_path = path  # pyrefly: ignore[missing-attribute]
-    module.qwix_root = root  # pyrefly: ignore[missing-attribute]
     # Disable quant_stats update for the first call.
     module.disable_quant_stats_update = True  # pyrefly: ignore[missing-attribute]
     # Set the rngs, which is shared by all modules and useful for lora weights
@@ -246,6 +245,19 @@ def _input_transform(provider: qconfig.QuantizationProvider, args, kwargs):
   model, *args = args
   model, args, kwargs = provider.process_model_inputs(model, args, kwargs)
   return (model, *args), kwargs
+
+
+def _rooted(method: Any) -> Any:
+  """`method`, a quantized nnx model's call, its model the root of the current
+  module's tree throughout (`flax_util.nnx_root`): the model it is called on,
+  a clone or a graph merged again its own."""
+
+  @functools.wraps(method)
+  def call(self, *args, **kwargs):
+    with flax_util.nnx_root(self):
+      return method(self, *args, **kwargs)
+
+  return call
 
 
 def _output_transform_nnx(
