@@ -131,6 +131,60 @@ class QconfigTest(absltest.TestCase):
     self.assertEqual([r.module_path for r in unused], ['other'])
     self.assertIsNone(qconfig.get_rule_at('dot_general', ('other',)))
 
+  def test_captured_rules_answer_as_rule_at_did_after_interception_ends(self):
+    """`captured_rules` holds the active providers in fallthrough order: its
+    `rule_at` answers at every path as `get_rule_at` did where it was taken,
+    the nested provider's rule where the outer one matches none, after their
+    interception ends, counting no rule match; with none active, none."""
+    from flax import linen as nn  # pylint: disable=g-import-not-at-top
+    from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
+
+    paths = (('child',), ('other',), ('other', 'deeper'))
+    seen = []
+
+    class Child(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        seen.append((
+            qconfig.captured_rules(),
+            [qconfig.get_rule_at('dot_general', path) for path in paths],
+        ))
+        return x
+
+    inner = qconfig.QuantizationRule(
+        module_path='child', weight_qtype=jnp.int8, act_qtype=jnp.int8
+    )
+    child = qwix_model.quantize_model(Child(), qt.QtProvider([inner]))
+
+    class Parent(nn.Module):
+      child: nn.Module
+
+      @nn.compact
+      def __call__(self, x):
+        return self.child(x)
+
+    other = qconfig.QuantizationRule(module_path='other', weight_qtype=jnp.int4)
+    provider = qt.QtProvider([other])
+    parent = qwix_model.quantize_model(Parent(child), provider)
+    parent.init(jax.random.key(0), jnp.ones((1, 4)))
+    captured, answered = seen[-1]
+    self.assertLen(captured.providers, 2)
+    self.assertEqual(
+        [captured.rule_at('dot_general', path) for path in paths], answered
+    )
+    self.assertEqual(
+        [None if rule is None else rule.module_path for rule in answered],
+        ['child', 'other', None],
+    )
+    self.assertIsNone(captured.rule_at('einsum', ('nowhere',)))
+    self.assertEqual(
+        [r.module_path for r in provider.get_unused_rules()], ['other']
+    )
+    self.assertIsNone(
+        qconfig.captured_rules().rule_at('dot_general', ('other',))
+    )
+
   def test_a_module_roots_identity_tells_a_model_applied_afresh_apart(self):
     """`current_module_root` is one identity for a model and its submodules,
     another for a model applied afresh within one's call, though both count

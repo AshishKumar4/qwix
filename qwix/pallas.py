@@ -45,6 +45,8 @@ __all__ = [
     'get_current_rule',
     'get_rule_at',
     'active_rules',
+    'captured_rules',
+    'CapturedRules',
     'current_module_path',
     'current_module_root',
     'pallas_call',
@@ -63,6 +65,8 @@ dequantize = qarray.dequantize
 get_current_rule = qconfig.get_current_rule
 get_rule_at = qconfig.get_rule_at
 active_rules = qconfig.active_rules
+captured_rules = qconfig.captured_rules
+CapturedRules = qconfig.CapturedRules
 current_module_path = qconfig.current_module_path
 current_module_root = qconfig.current_module_root
 pallas_call = pallas.pallas_call
