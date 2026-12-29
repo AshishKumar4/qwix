@@ -127,6 +127,17 @@ def current_module_path() -> tuple[str, ...]:
   return tuple(map(str, flax_util.get_current_module_path()))
 
 
+def current_module_root() -> Any:
+  """Returns the root of the current module's tree, or None outside a module.
+
+  An identity alone, compared by itself: two modules share it where their
+  paths (`current_module_path`) count from one root. A model applied afresh
+  within another's call counts its paths from a root of its own, though both
+  may read alike (each root's path is ()).
+  """
+  return flax_util.get_current_module_root()
+
+
 def check_unsupported_options(op: str, options: dict[str, Any]) -> None:
   """Raises if `options` sets an option that a quantized op must not ignore.
 

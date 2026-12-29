@@ -42,16 +42,8 @@ def should_update_quant_stats() -> bool:
       return not module.disable_quant_stats_update  # pyrefly: ignore[missing-attribute]
 
 
-def get_current_module() -> nn.Module | nnx.Module:
-  """Returns the current module, or raises an error if current module is not known.
-
-  Args: None.
-
-  Returns:
-    The current module, it can be either a linen module or an nnx module.
-  Raises:
-    ValueError: If the current module is not known.
-  """
+def _current_module() -> nn.Module | nnx.Module | None:
+  """Returns the current module, a linen or an nnx module, or None if none is."""
   # Linen modules can be found in nn.module._context.module_stack.
   if nn.module._context.module_stack and nn.module._context.module_stack[-1]:  # pylint: disable=protected-access
     return nn.module._context.module_stack[-1]  # pylint: disable=protected-access
@@ -64,8 +56,45 @@ def get_current_module() -> nn.Module | nnx.Module:
     ):
       return current_frame.f_locals['self']
     current_frame = current_frame.f_back
+  return None
 
-  raise ValueError('Current module is not known.')
+
+def get_current_module() -> nn.Module | nnx.Module:
+  """Returns the current module, or raises an error if current module is not known.
+
+  Args: None.
+
+  Returns:
+    The current module, it can be either a linen module or an nnx module.
+  Raises:
+    ValueError: If the current module is not known.
+  """
+  module = _current_module()
+  if module is None:
+    raise ValueError('Current module is not known.')
+  return module
+
+
+class ModuleRoot:
+  """The root of one nnx model's module tree, as `quantize_model` set it."""
+
+  __slots__ = ()
+
+
+def get_current_module_root() -> Any:
+  """Returns the root of the current module's tree, or None outside a module.
+
+  The root scope a linen module is bound in, or the root an nnx model's
+  modules were given as `quantize_model` quantized it (`ModuleRoot`): an
+  identity alone, equal for two modules whose paths count from one root.
+  """
+  module = _current_module()
+  match module:
+    case nn.Module():
+      return None if module.scope is None else module.scope.root
+    case nnx.Module():
+      return getattr(module, 'qwix_root', None)
+  return None
 
 
 def get_current_module_path() -> tuple[str, ...]:

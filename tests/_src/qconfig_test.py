@@ -131,6 +131,68 @@ class QconfigTest(absltest.TestCase):
     self.assertEqual([r.module_path for r in unused], ['other'])
     self.assertIsNone(qconfig.get_rule_at('dot_general', ('other',)))
 
+  def test_a_module_roots_identity_tells_a_model_applied_afresh_apart(self):
+    """`current_module_root` is one identity for a model and its submodules,
+    another for a model applied afresh within one's call, though both count
+    their paths from () alike; the root an nnx model's modules were given as
+    it was quantized; None outside every module."""
+    from flax import linen as nn  # pylint: disable=g-import-not-at-top
+
+    seen = {}
+
+    class Child(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        seen['fresh'] = (qconfig.current_module_path(),
+                         qconfig.current_module_root())
+        return x
+
+    class Inner(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        seen['inner'] = (qconfig.current_module_path(),
+                         qconfig.current_module_root())
+        return Child().apply({}, x)
+
+    class Outer(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        seen['outer'] = (qconfig.current_module_path(),
+                         qconfig.current_module_root())
+        return Inner(name='inner')(x)
+
+    Outer().apply({}, jnp.ones((1, 4)))
+    (outer_path, outer), (inner_path, inner), (fresh_path, fresh) = (
+        seen['outer'], seen['inner'], seen['fresh'])
+    self.assertEqual((outer_path, inner_path, fresh_path),
+                     ((), ('inner',), ()))
+    self.assertIs(outer, inner)
+    self.assertIsNot(fresh, outer)
+    self.assertIsNone(qconfig.current_module_root())
+
+    roots = []
+
+    class Tracked(nnx.Module):
+
+      def __init__(self, rngs: nnx.Rngs):
+        self.lin = nnx.Linear(4, 4, rngs=rngs)
+
+      def __call__(self, x):
+        roots.append(qconfig.current_module_root())
+        return self.lin(x)
+
+    rule = qconfig.QuantizationRule(module_path='.*', weight_qtype=jnp.int8)
+    first, second = (
+        qwix_model.quantize_model(
+            Tracked(nnx.Rngs(0)), ptq.PtqProvider([rule]), jnp.ones((1, 4)))
+        for _ in range(2))
+    self.assertIs(first.qwix_root, first.lin.qwix_root)
+    self.assertIsNot(first.qwix_root, second.qwix_root)
+    self.assertEqual(roots, [first.qwix_root, second.qwix_root])
+
   def test_active_rules_state_each_providers_rules_in_fallthrough_order(self):
     """`active_rules` gives each active provider's rules, in the order a query
     falls through them: the first rule among them matching a module is the one

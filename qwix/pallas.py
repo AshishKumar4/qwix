@@ -46,6 +46,7 @@ __all__ = [
     'get_rule_at',
     'active_rules',
     'current_module_path',
+    'current_module_root',
     'pallas_call',
     'dot_general',
     'dot',
@@ -63,6 +64,7 @@ get_current_rule = qconfig.get_current_rule
 get_rule_at = qconfig.get_rule_at
 active_rules = qconfig.active_rules
 current_module_path = qconfig.current_module_path
+current_module_root = qconfig.current_module_root
 pallas_call = pallas.pallas_call
 
 # Use loop-based implementations for Pallas kernels.

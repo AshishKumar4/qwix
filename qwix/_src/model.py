@@ -22,6 +22,7 @@ from flax import linen as nn
 from flax import nnx
 from qwix._src import interception
 from qwix._src import qconfig
+from qwix._src.utils import flax_util
 
 ModelType = nn.Module | nnx.Module
 
@@ -216,9 +217,12 @@ def quantize_nnx_model(
     raise ValueError("Rngs must be an nnx.Rngs instance.")
 
   # Unlike linen module, nnx module does not have scope or path attribute, we
-  # need to iterate over all modules and set the path for them.
+  # need to iterate over all modules and set the path for them, and the root
+  # their paths count from.
+  root = flax_util.ModuleRoot()
   for path, module in model.iter_modules():
     module.qwix_path = path  # pyrefly: ignore[missing-attribute]
+    module.qwix_root = root  # pyrefly: ignore[missing-attribute]
     # Disable quant_stats update for the first call.
     module.disable_quant_stats_update = True  # pyrefly: ignore[missing-attribute]
     # Set the rngs, which is shared by all modules and useful for lora weights
