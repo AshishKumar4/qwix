@@ -15,6 +15,7 @@
 
 from collections.abc import Callable, Collection, Sequence
 import dataclasses
+import functools
 import re
 from typing import Any
 
@@ -111,69 +112,71 @@ def get_rule_at(
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
-class CapturedRules:
-  """The providers that were active at `captured_rules`, in dispatch order.
+class RuleHandler:
+  """A provider's `get_rule_at` handler, registered with its detached form.
 
-  `rule_at` answers as `get_rule_at` answered where they were captured, at any
-  module path and whenever it is asked, after their interception ends too:
-  what a computation traced later (a derivative's rule at transposition, a
-  loop's body) reads the rules it was called under from, at the modules it
-  runs. Each provider answers through its detached lookup
-  (`QuantizationProvider.captured_rule_at`), given the providers after it.
-  Read only: no rule match counted, no op id taken.
+  `live(op_name, module_path)` answers as the provider's interception does,
+  falling through to the next active provider by calling `get_rule_at`;
+  `detached(op_name, module_path, rest)` answers alike from the providers after
+  it as they were captured (`rest`, a `CapturedRules`), never a live query. A
+  provider registers both together in its intercept map, so a capture answers
+  as the handler that runs does (`captured_rules`).
   """
 
-  providers: tuple['QuantizationProvider', ...] = ()
+  live: Callable[[str, tuple[str, ...]], 'QuantizationRule | None']
+  detached: Callable[
+      [str, tuple[str, ...], 'CapturedRules'], 'QuantizationRule | None'
+  ]
+
+  def __call__(
+      self, op_name: str, module_path: tuple[str, ...]
+  ) -> QuantizationRule | None:
+    return self.live(op_name, module_path)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class CapturedRules:
+  """The `get_rule_at` handlers that were active at `captured_rules`.
+
+  In dispatch order (`RuleHandler`s). `rule_at` answers as `get_rule_at`
+  answered where they were captured, at any module path and whenever it is
+  asked, after their interception ends too: what a computation traced later (a
+  derivative's rule at transposition, a loop's body) reads the rules it was
+  called under from, at the modules it runs. Each handler answers through its
+  detached form, given the handlers after it. Read only: no rule match
+  counted, no op id taken.
+  """
+
+  handlers: tuple[RuleHandler, ...] = ()
 
   def rule_at(
       self, op_name: str, module_path: tuple[str, ...]
   ) -> QuantizationRule | None:
-    """The first captured provider's answer for `op_name` at `module_path`."""
-    if not self.providers:
+    """The first captured handler's answer for `op_name` at `module_path`."""
+    if not self.handlers:
       return None
-    first, *rest = self.providers
-    return first.captured_rule_at(
-        op_name, module_path, CapturedRules(tuple(rest))
-    )
+    first, *rest = self.handlers
+    return first.detached(op_name, module_path, CapturedRules(tuple(rest)))
 
 
 def captured_rules() -> CapturedRules:
-  """Returns the active providers as they stand (`CapturedRules`).
+  """Returns the active `get_rule_at` handlers as they stand (`CapturedRules`).
 
-  In dispatch order, none where none intercepts.
+  Those a `get_rule_at` call here reaches, in dispatch order, none where none
+  intercepts.
 
   Raises:
-    ValueError: where an interceptor answers `get_rule_at` by a handler whose
-      provider states no detached lookup answering as it does
-      (`QuantizationProvider.captured_rule_at`), or outside the providers.
+    ValueError: where one of them is registered with no detached form (not a
+      `RuleHandler`), whose capture would answer otherwise than it does.
   """
-  providers = _captured_providers()
   handlers = interception.active_handlers('qwix._src.qconfig.get_rule_at')
-  if len(handlers) != len(providers):
-    raise ValueError(
-        f'{len(handlers)} interceptors answer get_rule_at and'
-        f' {len(providers)} providers are captured: a capture would answer'
-        ' otherwise than they do'
-    )
-  # pylint: disable=protected-access
-  for provider, handler in zip(providers, handlers, strict=True):
-    kind = type(provider)
-    stock = (
-        handler == provider._rule_at
-        and kind._rule_at is QuantizationProvider._rule_at
-    )
-    base = QuantizationProvider.captured_rule_at
-    if not stock and kind.captured_rule_at is base:
+  for handler in handlers:
+    if not isinstance(handler, RuleHandler):
       raise ValueError(
-          f'{kind.__qualname__} answers get_rule_at by a handler of its own'
-          ' and states no captured_rule_at answering as it does'
+          f'get_rule_at is answered by {handler!r}, registered with no'
+          ' detached form (a RuleHandler): no capture answers as it does'
       )
-  return CapturedRules(providers)
-
-
-def _captured_providers() -> tuple['QuantizationProvider', ...]:
-  """The active providers, in dispatch order (each one's intercept map)."""
-  return ()
+  return CapturedRules(handlers)
 
 
 def active_rules() -> tuple[Any, ...]:
@@ -285,35 +288,16 @@ class QuantizationProvider:
     idx = self._rule_index(op_name, '/'.join(map(str, module_path)))
     return None if idx is None else self._rules[idx]
 
-  def captured_rule_at(
+  def _detached_rule_at(
       self,
       op_name: str,
       module_path: tuple[str, ...],
       rest: CapturedRules,
   ) -> QuantizationRule | None:
-    """Its `get_rule_at` handler's answer, detached from interception.
-
-    Its own rule for `op_name` at `module_path`, else as `rest`, the providers
-    after it as they were captured, answers. A provider whose intercept map
-    answers `get_rule_at` by a handler of its own overrides this to answer as
-    that handler does, reading the providers after it through `rest` alone
-    (`rest.providers`, `rest.rule_at`), never a live query, which no capture
-    replays: `captured_rules` refuses one that does not.
-
-    Args:
-      op_name: The op whose rule is asked.
-      module_path: The module path the rule is asked at.
-      rest: The providers after this one, captured.
-
-    Returns:
-      The rule, or None where none matches.
-    """
+    """`_rule_at` detached (`RuleHandler.detached`): its own rule, else as
+    `rest`, the handlers after it as they were captured, answers."""
     rule = self._own_rule(op_name, module_path)
     return rule if rule is not None else rest.rule_at(op_name, module_path)
-
-  def _captured_providers(self) -> tuple['QuantizationProvider', ...]:
-    """Itself, then the next active providers (`captured_rules`)."""
-    return (self, *_captured_providers())
 
   def dispatch_key(self) -> Any:
     """What decides the ops this provider's interception gives, stated.
@@ -355,9 +339,12 @@ class QuantizationProvider:
     # Common functions that are intercepted by all quantization providers.
     intercept_map = {
         'qwix._src.qconfig.get_current_rule': self._current_rule,
-        'qwix._src.qconfig.get_rule_at': self._rule_at,
+        # The base pair: a subclass answering otherwise registers its own.
+        'qwix._src.qconfig.get_rule_at': RuleHandler(
+            functools.partial(QuantizationProvider._rule_at, self),
+            functools.partial(QuantizationProvider._detached_rule_at, self),
+        ),
         'qwix._src.qconfig.active_rules': self._active_rules,
-        'qwix._src.qconfig._captured_providers': self._captured_providers,
     }
     if interception.has_attribute('jax.experimental.pallas.pallas_call'):
       # 1. Disable interceptions during the pallas_call factory setup.

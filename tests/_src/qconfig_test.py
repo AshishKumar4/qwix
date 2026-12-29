@@ -172,68 +172,78 @@ class QconfigTest(absltest.TestCase):
     return paths, seen[-1]
 
   def _custom_kinds(self):
-    """Two providers answering `get_rule_at` by a handler of their own: a rule
-    of their own at `custom`, and at `stacked` where one provider stands after
-    them (`active_rules`), their rules' elsewhere; the first answering alike
-    detached (`captured_rule_at`), the second stating no such lookup."""
+    """Providers answering `get_rule_at` by a handler of their own: a rule of
+    their own at `custom`, and at `stacked` where one provider stands after
+    them (`active_rules`), their rules' elsewhere. `Paired` registers it with
+    its detached form (`RuleHandler`); `Bare` registers it alone; `Replaced`,
+    a `Paired`, replaces its live handler alone."""
     from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
 
     custom = qconfig.QuantizationRule(
         module_path='custom', weight_qtype=jnp.int4
     )
 
-    def answer(op_name, module_path, after, fallthrough):
-      del op_name
+    def answer(module_path, after, fallthrough):
       if tuple(module_path) == ('custom',) or (
           tuple(module_path) == ('stacked',) and after == 1
       ):
         return custom
       return fallthrough()
 
-    class Handled(qt.QtProvider):
+    # pylint: disable=protected-access
+    class Bare(qt.QtProvider):
 
-      def get_intercept_map(self):
-        # pylint: disable=protected-access
-        def rule_at(op_name, module_path):
-          return answer(
-              op_name,
-              module_path,
-              len(qconfig.active_rules()),
-              lambda: self._rule_at(op_name, module_path),
-          )
-
-        return {
-            **super().get_intercept_map(),
-            'qwix._src.qconfig.get_rule_at': rule_at,
-        }
-
-    class Detached(Handled):
-
-      def captured_rule_at(self, op_name, module_path, rest):
+      def live(self, op_name, module_path):
         return answer(
-            op_name,
             module_path,
-            len(rest.providers),
-            lambda: super(Detached, self).captured_rule_at(
-                op_name, module_path, rest
-            ),
+            len(qconfig.active_rules()),
+            lambda: self._rule_at(op_name, module_path),
         )
 
-    return Detached, Handled
+      def handler(self):
+        return self.live
+
+      def get_intercept_map(self):
+        return {
+            **super().get_intercept_map(),
+            'qwix._src.qconfig.get_rule_at': self.handler(),
+        }
+
+    class Paired(Bare):
+
+      def detached(self, op_name, module_path, rest):
+        return answer(
+            module_path,
+            len(rest.handlers),
+            lambda: self._detached_rule_at(op_name, module_path, rest),
+        )
+
+      def handler(self):
+        return qconfig.RuleHandler(self.live, self.detached)
+
+    class Replaced(Paired):
+
+      def get_intercept_map(self):
+        return {
+            **super().get_intercept_map(),
+            'qwix._src.qconfig.get_rule_at': self.live,
+        }
+
+    return Paired, Bare, Replaced
 
   def test_captured_rules_answer_as_rule_at_did_after_interception_ends(self):
-    """`captured_rules` holds the active providers in dispatch order: its
-    `rule_at` answers at every path as `get_rule_at` did where it was taken,
-    after their interception ends, through each one's detached lookup: an
-    outer provider's own handler's (a custom one's, at a path the nested stock
-    provider misses, and at one where it reads the providers after it), the
-    nested provider's rule where the outer one matches none, counting no rule
-    match; with none active, none."""
-    detached, _ = self._custom_kinds()
+    """`captured_rules` holds the active `get_rule_at` handlers in dispatch
+    order: its `rule_at` answers at every path as `get_rule_at` did where it
+    was taken, after their interception ends, through each one's detached
+    form: an outer provider's own handler's (a custom one's, at a path the
+    nested stock provider misses, and at one where it reads the providers
+    after it), the nested provider's rule where the outer one matches none,
+    counting no rule match; with none active, none."""
+    paired, _, _ = self._custom_kinds()
     other = qconfig.QuantizationRule(module_path='other', weight_qtype=jnp.int4)
-    provider = detached([other])
+    provider = paired([other])
     paths, (captured, answered) = self._nested_under(provider)
-    self.assertLen(captured.providers, 2)
+    self.assertLen(captured.handlers, 2)
     self.assertEqual(
         [captured.rule_at('dot_general', path) for path in paths], answered
     )
@@ -249,14 +259,16 @@ class QconfigTest(absltest.TestCase):
         qconfig.captured_rules().rule_at('dot_general', ('other',))
     )
 
-  def test_captured_rules_refuse_a_handler_with_no_detached_lookup(self):
-    """A provider answering `get_rule_at` by a handler of its own and stating
-    no `captured_rule_at` is refused a capture, which would answer otherwise
-    than its handler does where it reads more than the providers' rules."""
-    _, handled = self._custom_kinds()
-    _, (captured, answered) = self._nested_under(handled([]))
-    self.assertIsInstance(captured, ValueError)
-    self.assertEqual(answered[2].module_path, 'custom')
+  def test_captured_rules_refuse_a_handler_with_no_detached_form(self):
+    """A `get_rule_at` handler registered alone, a provider's own or one a
+    subclass puts in place of its parent's paired one, is refused a capture,
+    which would answer otherwise than it does where it reads more than the
+    providers' rules; live, it answers."""
+    _, bare, replaced = self._custom_kinds()
+    for kind in (bare, replaced):
+      _, (captured, answered) = self._nested_under(kind([]))
+      self.assertIsInstance(captured, ValueError)
+      self.assertEqual(answered[2].module_path, 'custom')
 
   def test_a_module_roots_identity_tells_a_model_applied_afresh_apart(self):
     """`current_module_root` is one identity for a model and its submodules,

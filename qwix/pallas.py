@@ -47,6 +47,7 @@ __all__ = [
     'active_rules',
     'captured_rules',
     'CapturedRules',
+    'RuleHandler',
     'current_module_path',
     'current_module_root',
     'pallas_call',
@@ -67,6 +68,7 @@ get_rule_at = qconfig.get_rule_at
 active_rules = qconfig.active_rules
 captured_rules = qconfig.captured_rules
 CapturedRules = qconfig.CapturedRules
+RuleHandler = qconfig.RuleHandler
 current_module_path = qconfig.current_module_path
 current_module_root = qconfig.current_module_root
 pallas_call = pallas.pallas_call
