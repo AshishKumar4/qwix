@@ -131,25 +131,26 @@ class QconfigTest(absltest.TestCase):
     self.assertEqual([r.module_path for r in unused], ['other'])
     self.assertIsNone(qconfig.get_rule_at('dot_general', ('other',)))
 
-  def test_captured_rules_answer_as_rule_at_did_after_interception_ends(self):
-    """`captured_rules` holds the active `get_rule_at` handlers in dispatch
-    order: its `rule_at` answers at every path as `get_rule_at` did where it
-    was taken, after their interception ends: an outer provider's own handler
-    (a custom one's, at a path the nested stock provider misses), the nested
-    provider's rule where the outer one matches none, counting no rule match;
-    with none active, none."""
+  def _nested_under(self, outer):
+    """A Child whose calls note `captured_rules` (or its refusal) and the live
+    `get_rule_at` at each of `paths`, quantized by a stock provider matching
+    `child`, under a Parent `outer` quantizes, initialized."""
     from flax import linen as nn  # pylint: disable=g-import-not-at-top
     from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
 
-    paths = (('child',), ('other',), ('custom',), ('other', 'deeper'))
+    paths = (('child',), ('other',), ('custom',), ('stacked',), ('a', 'b'))
     seen = []
 
     class Child(nn.Module):
 
       @nn.compact
       def __call__(self, x):
+        try:
+          captured = qconfig.captured_rules()
+        except ValueError as refused:
+          captured = refused
         seen.append((
-            qconfig.captured_rules(),
+            captured,
             [qconfig.get_rule_at('dot_general', path) for path in paths],
         ))
         return x
@@ -166,38 +167,79 @@ class QconfigTest(absltest.TestCase):
       def __call__(self, x):
         return self.child(x)
 
+    parent = qwix_model.quantize_model(Parent(child), outer)
+    parent.init(jax.random.key(0), jnp.ones((1, 4)))
+    return paths, seen[-1]
+
+  def _custom_kinds(self):
+    """Two providers answering `get_rule_at` by a handler of their own: a rule
+    of their own at `custom`, and at `stacked` where one provider stands after
+    them (`active_rules`), their rules' elsewhere; the first answering alike
+    detached (`captured_rule_at`), the second stating no such lookup."""
+    from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
+
     custom = qconfig.QuantizationRule(
         module_path='custom', weight_qtype=jnp.int4
     )
 
-    class Custom(qt.QtProvider):
-      """A provider answering `get_rule_at` by a handler of its own: a rule of
-      its own at `custom`, its rules' elsewhere, falling through as they do."""
+    def answer(op_name, module_path, after, fallthrough):
+      del op_name
+      if tuple(module_path) == ('custom',) or (
+          tuple(module_path) == ('stacked',) and after == 1
+      ):
+        return custom
+      return fallthrough()
+
+    class Handled(qt.QtProvider):
 
       def get_intercept_map(self):
         # pylint: disable=protected-access
         def rule_at(op_name, module_path):
-          if tuple(module_path) == ('custom',):
-            return custom
-          return self._rule_at(op_name, module_path)
+          return answer(
+              op_name,
+              module_path,
+              len(qconfig.active_rules()),
+              lambda: self._rule_at(op_name, module_path),
+          )
 
         return {
             **super().get_intercept_map(),
             'qwix._src.qconfig.get_rule_at': rule_at,
         }
 
+    class Detached(Handled):
+
+      def captured_rule_at(self, op_name, module_path, rest):
+        return answer(
+            op_name,
+            module_path,
+            len(rest.providers),
+            lambda: super(Detached, self).captured_rule_at(
+                op_name, module_path, rest
+            ),
+        )
+
+    return Detached, Handled
+
+  def test_captured_rules_answer_as_rule_at_did_after_interception_ends(self):
+    """`captured_rules` holds the active providers in dispatch order: its
+    `rule_at` answers at every path as `get_rule_at` did where it was taken,
+    after their interception ends, through each one's detached lookup: an
+    outer provider's own handler's (a custom one's, at a path the nested stock
+    provider misses, and at one where it reads the providers after it), the
+    nested provider's rule where the outer one matches none, counting no rule
+    match; with none active, none."""
+    detached, _ = self._custom_kinds()
     other = qconfig.QuantizationRule(module_path='other', weight_qtype=jnp.int4)
-    provider = Custom([other])
-    parent = qwix_model.quantize_model(Parent(child), provider)
-    parent.init(jax.random.key(0), jnp.ones((1, 4)))
-    captured, answered = seen[-1]
-    self.assertLen(captured.handlers, 2)
+    provider = detached([other])
+    paths, (captured, answered) = self._nested_under(provider)
+    self.assertLen(captured.providers, 2)
     self.assertEqual(
         [captured.rule_at('dot_general', path) for path in paths], answered
     )
     self.assertEqual(
         [None if rule is None else rule.module_path for rule in answered],
-        ['child', 'other', 'custom', None],
+        ['child', 'other', 'custom', 'custom', None],
     )
     self.assertIsNone(captured.rule_at('einsum', ('nowhere',)))
     self.assertEqual(
@@ -206,6 +248,15 @@ class QconfigTest(absltest.TestCase):
     self.assertIsNone(
         qconfig.captured_rules().rule_at('dot_general', ('other',))
     )
+
+  def test_captured_rules_refuse_a_handler_with_no_detached_lookup(self):
+    """A provider answering `get_rule_at` by a handler of its own and stating
+    no `captured_rule_at` is refused a capture, which would answer otherwise
+    than its handler does where it reads more than the providers' rules."""
+    _, handled = self._custom_kinds()
+    _, (captured, answered) = self._nested_under(handled([]))
+    self.assertIsInstance(captured, ValueError)
+    self.assertEqual(answered[2].module_path, 'custom')
 
   def test_a_module_roots_identity_tells_a_model_applied_afresh_apart(self):
     """`current_module_root` is one identity for a model and its submodules,
