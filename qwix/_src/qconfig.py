@@ -288,6 +288,19 @@ class QuantizationProvider:
     idx = self._rule_index(op_name, '/'.join(map(str, module_path)))
     return None if idx is None else self._rules[idx]
 
+  def _rule_handler(self) -> Callable[..., QuantizationRule | None]:
+    """Its `get_rule_at` handler: its `_rule_at`, paired with its detached form
+    (`RuleHandler`) where that is the base one's; a subclass's own `_rule_at`
+    alone, which a capture refuses (`captured_rules`) unless the subclass
+    registers its own `RuleHandler`."""
+    if type(self)._rule_at is not QuantizationProvider._rule_at:
+      return self._rule_at
+    # The base live lookup's own detached form, both reading `_own_rule`.
+    return RuleHandler(
+        self._rule_at,
+        functools.partial(QuantizationProvider._detached_rule_at, self),
+    )
+
   def _detached_rule_at(
       self,
       op_name: str,
@@ -339,11 +352,7 @@ class QuantizationProvider:
     # Common functions that are intercepted by all quantization providers.
     intercept_map = {
         'qwix._src.qconfig.get_current_rule': self._current_rule,
-        # The base pair: a subclass answering otherwise registers its own.
-        'qwix._src.qconfig.get_rule_at': RuleHandler(
-            functools.partial(QuantizationProvider._rule_at, self),
-            functools.partial(QuantizationProvider._detached_rule_at, self),
-        ),
+        'qwix._src.qconfig.get_rule_at': self._rule_handler(),
         'qwix._src.qconfig.active_rules': self._active_rules,
     }
     if interception.has_attribute('jax.experimental.pallas.pallas_call'):

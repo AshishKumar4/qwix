@@ -176,7 +176,8 @@ class QconfigTest(absltest.TestCase):
     their own at `custom`, and at `stacked` where one provider stands after
     them (`active_rules`), their rules' elsewhere. `Paired` registers it with
     its detached form (`RuleHandler`); `Bare` registers it alone; `Replaced`,
-    a `Paired`, replaces its live handler alone."""
+    a `Paired`, replaces its live handler alone; `Overriding` overrides the
+    base provider's `_rule_at` with it, inheriting the base intercept map."""
     from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
 
     custom = qconfig.QuantizationRule(
@@ -229,7 +230,16 @@ class QconfigTest(absltest.TestCase):
             'qwix._src.qconfig.get_rule_at': self.live,
         }
 
-    return Paired, Bare, Replaced
+    class Overriding(qt.QtProvider):
+
+      def _rule_at(self, op_name, module_path):
+        return answer(
+            module_path,
+            len(qconfig.active_rules()),
+            lambda: super(Overriding, self)._rule_at(op_name, module_path),
+        )
+
+    return Paired, Bare, Replaced, Overriding
 
   def test_captured_rules_answer_as_rule_at_did_after_interception_ends(self):
     """`captured_rules` holds the active `get_rule_at` handlers in dispatch
@@ -239,7 +249,7 @@ class QconfigTest(absltest.TestCase):
     nested stock provider misses, and at one where it reads the providers
     after it), the nested provider's rule where the outer one matches none,
     counting no rule match; with none active, none."""
-    paired, _, _ = self._custom_kinds()
+    paired, *_ = self._custom_kinds()
     other = qconfig.QuantizationRule(module_path='other', weight_qtype=jnp.int4)
     provider = paired([other])
     paths, (captured, answered) = self._nested_under(provider)
@@ -260,12 +270,13 @@ class QconfigTest(absltest.TestCase):
     )
 
   def test_captured_rules_refuse_a_handler_with_no_detached_form(self):
-    """A `get_rule_at` handler registered alone, a provider's own or one a
-    subclass puts in place of its parent's paired one, is refused a capture,
-    which would answer otherwise than it does where it reads more than the
-    providers' rules; live, it answers."""
-    _, bare, replaced = self._custom_kinds()
-    for kind in (bare, replaced):
+    """A `get_rule_at` handler registered alone, a provider's own, one a
+    subclass puts in place of its parent's paired one, or a subclass's own
+    `_rule_at` under the base intercept map, is refused a capture, which would
+    answer otherwise than it does where it reads more than the providers'
+    rules; live, each answers as its handler does."""
+    _, *alone = self._custom_kinds()
+    for kind in alone:
       _, (captured, answered) = self._nested_under(kind([]))
       self.assertIsInstance(captured, ValueError)
       self.assertEqual(answered[2].module_path, 'custom')
