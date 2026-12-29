@@ -132,14 +132,16 @@ class QconfigTest(absltest.TestCase):
     self.assertIsNone(qconfig.get_rule_at('dot_general', ('other',)))
 
   def test_captured_rules_answer_as_rule_at_did_after_interception_ends(self):
-    """`captured_rules` holds the active providers in fallthrough order: its
-    `rule_at` answers at every path as `get_rule_at` did where it was taken,
-    the nested provider's rule where the outer one matches none, after their
-    interception ends, counting no rule match; with none active, none."""
+    """`captured_rules` holds the active `get_rule_at` handlers in dispatch
+    order: its `rule_at` answers at every path as `get_rule_at` did where it
+    was taken, after their interception ends: an outer provider's own handler
+    (a custom one's, at a path the nested stock provider misses), the nested
+    provider's rule where the outer one matches none, counting no rule match;
+    with none active, none."""
     from flax import linen as nn  # pylint: disable=g-import-not-at-top
     from qwix._src.providers import qt  # pylint: disable=g-import-not-at-top
 
-    paths = (('child',), ('other',), ('other', 'deeper'))
+    paths = (('child',), ('other',), ('custom',), ('other', 'deeper'))
     seen = []
 
     class Child(nn.Module):
@@ -164,18 +166,38 @@ class QconfigTest(absltest.TestCase):
       def __call__(self, x):
         return self.child(x)
 
+    custom = qconfig.QuantizationRule(
+        module_path='custom', weight_qtype=jnp.int4
+    )
+
+    class Custom(qt.QtProvider):
+      """A provider answering `get_rule_at` by a handler of its own: a rule of
+      its own at `custom`, its rules' elsewhere, falling through as they do."""
+
+      def get_intercept_map(self):
+        # pylint: disable=protected-access
+        def rule_at(op_name, module_path):
+          if tuple(module_path) == ('custom',):
+            return custom
+          return self._rule_at(op_name, module_path)
+
+        return {
+            **super().get_intercept_map(),
+            'qwix._src.qconfig.get_rule_at': rule_at,
+        }
+
     other = qconfig.QuantizationRule(module_path='other', weight_qtype=jnp.int4)
-    provider = qt.QtProvider([other])
+    provider = Custom([other])
     parent = qwix_model.quantize_model(Parent(child), provider)
     parent.init(jax.random.key(0), jnp.ones((1, 4)))
     captured, answered = seen[-1]
-    self.assertLen(captured.providers, 2)
+    self.assertLen(captured.handlers, 2)
     self.assertEqual(
         [captured.rule_at('dot_general', path) for path in paths], answered
     )
     self.assertEqual(
         [None if rule is None else rule.module_path for rule in answered],
-        ['child', 'other', None],
+        ['child', 'other', 'custom', None],
     )
     self.assertIsNone(captured.rule_at('einsum', ('nowhere',)))
     self.assertEqual(

@@ -14,6 +14,7 @@
 """Model-level quantization config."""
 
 from collections.abc import Callable, Collection, Sequence
+import contextvars
 import dataclasses
 import re
 from typing import Any
@@ -104,45 +105,64 @@ def get_rule_at(
   """Returns the rule the active providers take for `op_name` at `module_path`.
 
   Read only: no rule match counted, no op id taken, whichever module is
-  current. None where no provider intercepts or none matches.
+  current. None where no provider intercepts or none matches; within a
+  captured chain's `rule_at`, its next handler's answer (`CapturedRules`).
   """
-  del op_name, module_path
-  return None
+  replayed = _REPLAYED.get()
+  if not replayed:
+    return None
+  token = _REPLAYED.set(replayed[1:])
+  try:
+    return replayed[0](op_name, module_path)
+  finally:
+    _REPLAYED.reset(token)
+
+
+_REPLAYED: contextvars.ContextVar[tuple[Callable[..., Any], ...]] = (
+    contextvars.ContextVar('qwix_replayed_rule_handlers', default=())
+)
+"""The `get_rule_at` handlers a `CapturedRules.rule_at` has yet to reach."""
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class CapturedRules:
-  """The providers that were active at `captured_rules`, in fallthrough order.
+  """The `get_rule_at` handlers that were active at `captured_rules`.
 
-  `rule_at` answers as `get_rule_at` answered where they were captured, at any
-  module path and whenever it is asked, after their interception ends too:
-  what a computation traced later (a derivative's rule at transposition, a
-  loop's body) reads the rules it was called under from, at the modules it
-  runs. Read only: no rule match counted, no op id taken.
+  In dispatch order, each a provider's own (its intercept map's, a custom one's
+  as it gives it), each falling through to the next. `rule_at` answers as
+  `get_rule_at` answered where they were captured, at any module path and
+  whenever it is asked, after their interception ends too: what a computation
+  traced later (a derivative's rule at transposition, a loop's body) reads the
+  rules it was called under from, at the modules it runs. Read only: no rule
+  match counted, no op id taken.
   """
 
-  providers: tuple['QuantizationProvider', ...] = ()
+  handlers: tuple[Callable[..., Any], ...] = ()
 
   def rule_at(
       self, op_name: str, module_path: tuple[str, ...]
   ) -> QuantizationRule | None:
-    """The first captured provider's rule for `op_name` at `module_path`."""
-    # pylint: disable=protected-access
-    path = '/'.join(map(str, module_path))
-    for provider in self.providers:
-      idx = provider._rule_index(op_name, path)
-      if idx is not None:
-        return provider._rules[idx]
-    return None
+    """The captured handlers' rule for `op_name` at `module_path`, each one's
+    fallthrough (`get_rule_at`) reaching the next, no live provider among them.
+    """
+    token = _REPLAYED.set(self.handlers)
+    try:
+      return interception.disable_interceptions(get_rule_at)(
+          op_name, module_path
+      )
+    finally:
+      _REPLAYED.reset(token)
 
 
 def captured_rules() -> CapturedRules:
-  """Returns the active providers as they stand (`CapturedRules`).
+  """Returns the active `get_rule_at` handlers as they stand (`CapturedRules`).
 
-  Each in the order a query falls through them (`get_current_rule`,
-  `get_rule_at`), none where none intercepts.
+  Those a `get_rule_at` call here reaches, in dispatch order, none where none
+  intercepts.
   """
-  return CapturedRules()
+  return CapturedRules(
+      interception.active_handlers('qwix._src.qconfig.get_rule_at')
+  )
 
 
 def active_rules() -> tuple[Any, ...]:
@@ -244,7 +264,10 @@ class QuantizationProvider:
 
     Read only, as `get_rule_at` is: no rule match counted, no op id taken.
     """
-    return self._captured_rules().rule_at(op_name, module_path)
+    idx = self._rule_index(op_name, '/'.join(map(str, module_path)))
+    if idx is not None:
+      return self._rules[idx]
+    return get_rule_at(op_name, module_path)
 
   def dispatch_key(self) -> Any:
     """What decides the ops this provider's interception gives, stated.
@@ -271,10 +294,6 @@ class QuantizationProvider:
     """Its dispatch key, then the next active providers' (`active_rules`)."""
     return (self.dispatch_key(), *active_rules())
 
-  def _captured_rules(self) -> CapturedRules:
-    """Itself, then the next active providers (`captured_rules`)."""
-    return CapturedRules((self, *captured_rules().providers))
-
   def _current_rule(self, op_name: str) -> QuantizationRule | None:
     """This provider's rule for `op_name` at the current module, else the next active provider's.
 
@@ -292,7 +311,6 @@ class QuantizationProvider:
         'qwix._src.qconfig.get_current_rule': self._current_rule,
         'qwix._src.qconfig.get_rule_at': self._rule_at,
         'qwix._src.qconfig.active_rules': self._active_rules,
-        'qwix._src.qconfig.captured_rules': self._captured_rules,
     }
     if interception.has_attribute('jax.experimental.pallas.pallas_call'):
       # 1. Disable interceptions during the pallas_call factory setup.

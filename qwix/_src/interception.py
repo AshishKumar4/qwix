@@ -406,6 +406,22 @@ class _InterceptionManager:
       with self._lock:
         self._intercepted_threads[(this_thread, interceptor_to_use[0])] = True
 
+  def active_handlers(self, name: str) -> tuple[Function, ...]:
+    """The handlers a call of `name` reaches on the current thread now.
+
+    Each enabled interceptor's that intercepts it, in the order
+    `_on_intercepted_called` takes them, a later one's within an earlier one's
+    as each falls through.
+    """
+    this_thread = threading.get_ident()
+    with self._lock:
+      return tuple(
+          interceptor[name]
+          for interceptor in self._interceptors
+          if self._intercepted_threads.get((this_thread, interceptor.id), False)
+          and name in interceptor
+      )
+
   def disable_interception(self) -> list[int]:
     """Disables all interceptions for the current thread and returns the list of disabled interceptors."""
     this_thread = threading.get_ident()
@@ -440,6 +456,19 @@ def active_interception_token() -> tuple[int, ...] | None:
   for dispatch meanwhile) reads the same token.
   """
   return interception_manager.active_ids()
+
+
+def active_handlers(name: str) -> tuple[Function, ...]:
+  """Returns the handlers a call of the function `name` reaches here now.
+
+  In dispatch order (`_InterceptionManager.active_handlers`), `name` as an
+  intercept map names it, keyed as its interceptors are
+  (`_preprocess_interceptor`).
+  """
+  (key,) = _preprocess_interceptor(
+      Interceptor(mapping={name: None}, id=0), disable_jit=False
+  )
+  return interception_manager.active_handlers(key)
 
 
 def _fn_to_code(fn: Function) -> types.CodeType:
