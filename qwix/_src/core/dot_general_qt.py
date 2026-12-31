@@ -168,7 +168,7 @@ def _apply_rhs_scale_to_lhs(lhs, rhs_scale, dnums):
   return qarray.call_with_generic_broadcast(jnp.multiply, lhs, lhs_scale)
 
 
-def _get_residual_for_backward(
+def get_residual_for_backward(
     config: DotGeneralQtConfig,
     operand_in: jax.Array,
     operand_qt: qarray.MaybeQArray,
@@ -263,7 +263,7 @@ def dot_general_qt_bwd(
       g_calibration_method = config.dlhs_grad_calibration_method
       g_noise_fn = config.dlhs_stochastic_rounding_noise_fn
       g_disable_channelwise_axes = config.dlhs_grad_disable_channelwise_axes
-      y = _get_residual_for_backward(config, rhs_in, rhs)
+      y = get_residual_for_backward(config, rhs_in, rhs)
       y_qtype = config.dlhs_residual_qtype
       y_calibration_method = config.dlhs_residual_calibration_method
       y_disable_channelwise_axes = config.dlhs_residual_disable_channelwise_axes
@@ -273,7 +273,7 @@ def dot_general_qt_bwd(
       g_calibration_method = config.drhs_grad_calibration_method
       g_noise_fn = config.drhs_stochastic_rounding_noise_fn
       g_disable_channelwise_axes = config.drhs_grad_disable_channelwise_axes
-      y = _get_residual_for_backward(config, lhs_in, lhs)
+      y = get_residual_for_backward(config, lhs_in, lhs)
       y_qtype = config.drhs_residual_qtype
       y_calibration_method = config.drhs_residual_calibration_method
       y_disable_channelwise_axes = config.drhs_residual_disable_channelwise_axes

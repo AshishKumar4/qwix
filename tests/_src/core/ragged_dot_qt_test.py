@@ -16,6 +16,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax import numpy as jnp
+from qwix._src.core import dot_general_qt
 from qwix._src.core import qarray
 from qwix._src.core import ragged_dot_qt
 
@@ -45,7 +46,9 @@ def ragged_dot_fq(
 ) -> jax.Array:
   """Ragged dot implemented with fake quantization for baseline comparison."""
   lhs_how = qarray.HowToQuantize(qtype=config.lhs_qtype, channelwise_axes=[0])
-  rhs_how = qarray.HowToQuantize(qtype=config.rhs_qtype, channelwise_axes=[2])
+  rhs_how = qarray.HowToQuantize(
+      qtype=config.rhs_qtype, channelwise_axes=[0, 2]
+  )
   lhs_fq = _fake_quant(lhs, lhs_how)
   rhs_fq = _fake_quant(rhs, rhs_how)
   return jax.lax.ragged_dot(lhs_fq, rhs_fq, group_sizes)
@@ -149,6 +152,146 @@ class RaggedDotQtTest(parameterized.TestCase):
     )
     for x, y in zip(maes, expected_maes):
       self.assertLessEqual(x, y, msg=f"{maes} vs {expected_maes}")
+
+  @parameterized.named_parameters(
+      dict(testcase_name="absmax"),
+      dict(testcase_name="original_residuals", use_original_residuals=True),
+      dict(testcase_name="tiled", tile_size=16, use_original_residuals=True),
+      dict(
+          testcase_name="clipped",
+          lhs_calibration_method="absmax,0.5",
+          rhs_calibration_method="absmax,0.5",
+      ),
+      dict(
+          testcase_name="rms",
+          lhs_calibration_method="rms,2",
+          rhs_calibration_method="rms,2",
+      ),
+      dict(
+          testcase_name="asymmetric",
+          lhs_calibration_method="minmax",
+          use_original_residuals=True,
+      ),
+      dict(
+          testcase_name="shared_scales",
+          lhs_disable_channelwise_axes=True,
+          rhs_disable_channelwise_axes=True,
+          dlhs_grad_qtype=jnp.int8,
+          drhs_grad_qtype=jnp.int8,
+          dlhs_grad_disable_channelwise_axes=True,
+          drhs_grad_disable_channelwise_axes=True,
+      ),
+      dict(
+          testcase_name="bwd",
+          dlhs_grad_qtype=jnp.int8,
+          drhs_grad_qtype=jnp.int8,
+      ),
+      dict(
+          testcase_name="bwd_calibrated",
+          dlhs_grad_qtype=jnp.int8,
+          drhs_grad_qtype=jnp.int8,
+          dlhs_grad_calibration_method="rms,3",
+          drhs_grad_calibration_method="rms,3",
+      ),
+      dict(
+          testcase_name="bwd_fp8_tiled",
+          dlhs_grad_qtype=jnp.float8_e4m3fn,
+          drhs_grad_qtype=jnp.float8_e4m3fn,
+          drhs_tile_size=8,
+      ),
+      dict(
+          testcase_name="bwd_tile_count",
+          dlhs_grad_qtype=jnp.int8,
+          drhs_grad_qtype=jnp.int8,
+          drhs_tile_size=0.5,
+      ),
+      dict(
+          testcase_name="residuals_quantized_apart",
+          use_original_residuals=True,
+          dlhs_grad_qtype=jnp.int8,
+          drhs_grad_qtype=jnp.int8,
+          dlhs_residual_qtype=jnp.int8,
+          drhs_residual_qtype=jnp.int8,
+      ),
+      dict(testcase_name="weight_only", lhs_qtype=None),
+      dict(testcase_name="bf16", dtype=jnp.bfloat16, tolerance=2**-6),
+  )
+  def test_each_group_is_its_own_dot_general(
+      self, dtype=jnp.float32, tolerance=1e-5, **options
+  ):
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        **{"lhs_qtype": jnp.int8, "rhs_qtype": jnp.int8, **options}
+    )
+    # Groups of very different magnitudes, one of no rows, and rows past all.
+    sizes = (16, 0, 48, 24)
+    rows, padding = sum(sizes), 8
+    key = jax.random.split(jax.random.key(0), 3)
+    magnitude = jnp.array([1.0, 1.0, 64.0, 1 / 32])
+    of = jnp.repeat(jnp.arange(4), jnp.array(sizes))
+    lhs = jax.random.normal(key[0], (rows + padding, 64), dtype)
+    lhs = lhs.at[:rows].multiply(magnitude[of][:, None].astype(dtype))
+    rhs = jax.random.normal(key[1], (4, 64, 32), dtype)
+    rhs = rhs * magnitude[::-1, None, None].astype(dtype)
+    g = jax.random.normal(key[2], (rows + padding, 32), dtype)
+    g = g.at[:rows].multiply(magnitude[of][:, None].astype(dtype))
+
+    @jax.jit
+    def grouped(lhs, rhs, sizes):
+      out, pull = jax.vjp(
+          lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+          lhs,
+          rhs,
+      )
+      return out, *pull(g)
+
+    out, dlhs, drhs = grouped(lhs, rhs, jnp.array(sizes, jnp.int32))
+    start = 0
+    for group, size in enumerate(sizes):
+      own = slice(start, start + size)
+      start += size
+      if not size:
+        self.assertEqual(float(jnp.max(jnp.abs(drhs[group]))), 0)
+        continue
+      alone, pull = jax.vjp(
+          lambda l, r: dot_general_qt.dot_general_qt(
+              l, r, (((1,), (0,)), ((), ())), config
+          ),
+          lhs[own],
+          rhs[group],
+      )
+      expected_dlhs, expected_drhs = pull(g[own])
+      for name, found, expected in (
+          ("out", out[own], alone),
+          ("dlhs", dlhs[own], expected_dlhs),
+          ("drhs", drhs[group], expected_drhs),
+      ):
+        self.assertEqual(found.dtype, expected.dtype)
+        self.assertLessEqual(_mae(expected, found), tolerance, (name, group))
+
+  def test_a_group_does_not_depend_on_the_others(self):
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        lhs_qtype=jnp.int8,
+        rhs_qtype=jnp.int8,
+        dlhs_grad_qtype=jnp.int8,
+        drhs_grad_qtype=jnp.int8,
+    )
+    lhs = jax.random.normal(jax.random.key(0), (32, 16))
+    rhs = jax.random.normal(jax.random.key(1), (2, 16, 8))
+    sizes = jnp.array([16, 16], jnp.int32)
+
+    def grads(lhs, rhs, sizes):
+      out, pull = jax.vjp(
+          lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+          lhs,
+          rhs,
+      )
+      return out, *pull(out)
+
+    both = grads(lhs.at[16:].multiply(1e3), rhs.at[1].multiply(1e3), sizes)
+    first = grads(lhs[:16], rhs[:1], sizes[:1])
+    self.assertLessEqual(_mae(first[0], both[0][:16]), 1e-6)
+    self.assertLessEqual(_mae(first[1], both[1][:16]), 1e-6)
+    self.assertLessEqual(_mae(first[2], both[2][:1]), 1e-6)
 
   def test_traced_group_sizes(self):
     lhs = jax.random.normal(jax.random.key(0), (256, 64), jnp.float32)

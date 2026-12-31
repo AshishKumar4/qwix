@@ -213,9 +213,10 @@ class QtProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       group_offset: jax.Array | None = None,
+      **kwargs: Any,
   ) -> jax.Array:
     """QT ragged_dot."""
-    rule, _ = self._get_current_rule_and_op_id('ragged_dot')
+    rule, op_id = self._get_current_rule_and_op_id('ragged_dot')
     if rule is None or rule.weight_qtype is None:
       return jax.lax.ragged_dot(
           lhs,
@@ -224,16 +225,19 @@ class QtProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           group_offset=group_offset,
+          **kwargs,
       )
-    config = self._create_ragged_dot_qt_config(rule)
+    if group_offset is not None:
+      raise NotImplementedError(
+          'Quantized ragged_dot does not support group_offset.'
+      )
+    qconfig.check_unsupported_options('Quantized ragged_dot', kwargs)
+    # The groups' matrices are the weight, however they were formed.
+    config = self._create_dot_general_qt_config(
+        rule, op_id, lhs, rhs, rhs_is_weight=True  # pyrefly: ignore[bad-argument-type]
+    )
     return ragged_dot_qt.ragged_dot_qt(
-        lhs,
-        rhs,
-        group_sizes,
-        config,
-        precision,
-        preferred_element_type,
-        group_offset,
+        lhs, rhs, group_sizes, config, precision, preferred_element_type
     )
 
   def get_intercept_map(self):
@@ -311,14 +315,18 @@ class QtProvider(qconfig.QuantizationProvider):
       op_id: str,
       lhs: jax.Array,
       rhs: jax.Array,
+      *,
+      rhs_is_weight: bool | None = None,
   ) -> dot_general_qt.DotGeneralQtConfig:
-    """Creates a DotGeneralQtConfig for dot_general and einsum."""
+    """Creates a DotGeneralQtConfig for dot_general, einsum and ragged_dot."""
     assert isinstance(rule, QtRule), '_init_rule should have been called.'
 
     # LHS configs based on whether it's a weight or an activation.
     lhs_qtype = None
     lhs_calibration_method = None
-    lhs_is_weight = flax_util.find_param(lhs) is not None
+    lhs_is_weight = (
+        rhs_is_weight is None and flax_util.find_param(lhs) is not None
+    )
     lhs_collect_quant_stat = None
 
     if lhs_is_weight:
@@ -336,7 +344,8 @@ class QtProvider(qconfig.QuantizationProvider):
     # RHS configs based on whether it's a weight or an activation.
     rhs_qtype = None
     rhs_calibration_method = None
-    rhs_is_weight = flax_util.find_param(rhs) is not None
+    if rhs_is_weight is None:
+      rhs_is_weight = flax_util.find_param(rhs) is not None
     rhs_collect_quant_stat = None
 
     if rhs_is_weight:
@@ -401,19 +410,3 @@ class QtProvider(qconfig.QuantizationProvider):
     if rule.additional_qt_config:
       qt_config = dataclasses.replace(qt_config, **rule.additional_qt_config)
     return qt_config
-
-  def _create_ragged_dot_qt_config(
-      self,
-      rule: qconfig.QuantizationRule,
-  ) -> ragged_dot_qt.RaggedDotQtConfig:
-    """Creates a RaggedDotQtConfig for ragged_dot."""
-    assert isinstance(rule, QtRule), '_init_rule should have been called.'
-    # Assume LHS is an activation and RHS is a weight.
-    return ragged_dot_qt.RaggedDotQtConfig(
-        # fwd configs.
-        lhs_qtype=rule.act_qtype,  # pyrefly: ignore[bad-argument-type]
-        rhs_qtype=rule.weight_qtype,  # pyrefly: ignore[bad-argument-type]
-        # bwd configs.
-        dlhs_grad_qtype=rule.bwd_qtype,
-        drhs_grad_qtype=rule.bwd_qtype,
-    )

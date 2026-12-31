@@ -196,11 +196,17 @@ def _fast_ragged_dot_general(
   lhs_scale_transpose, rhs_scale_transpose = _ragged_get_scale_transpose(
       dimension_numbers, (len(lhs_val.shape), len(rhs_val.shape))
   )
+  # The scales multiply in at least float32: an integer product, or a narrow
+  # one's float32 sum, holds more bits than the scales' own dtype.
+  wide = jnp.promote_types(result_type, jnp.float32)
+  out = out.astype(wide)
   if lhs_scale is not None:
+    lhs_scale = lhs_scale.astype(wide)
     lhs_scale = qarray.split_axis(lhs_scale, {a: 1 for a in lhs_tiled_ca})
     lhs_scale = qarray.transpose_array(lhs_scale, lhs_scale_transpose)
     out = qarray.call_with_generic_broadcast(jnp.multiply, out, lhs_scale)
   if rhs_scale is not None:
+    rhs_scale = rhs_scale.astype(wide)
     rhs_scale = qarray.split_axis(rhs_scale, {a: 1 for a in rhs_tiled_ca})
     # Check if the scale has a group dimension that needs special handling.
     if (

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+
 from absl.testing import absltest
 from flax import linen as nn
 from flax import nnx
@@ -275,6 +277,72 @@ class QtTest(absltest.TestCase):
     y = jnp.ones((3, 4), dtype=jnp.float32)
     with self.assertRaises(NotImplementedError):
       Module(provider).apply({}, x, y)
+
+  def test_ragged_dot_forwards_its_options_unquantized(self):
+    class Module(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y, sizes):
+        return jax.lax.ragged_dot(x, y, sizes, out_sharding=None)
+
+    x = jax.random.normal(jax.random.key(0), (6, 4))
+    y = jax.random.normal(jax.random.key(1), (2, 4, 3))
+    sizes = jnp.array([2, 4], jnp.int32)
+    rule = qt.QtRule(module_path="another", weight_qtype=jnp.int8)
+    model = qwix_model.quantize_model(Module(), qt.QtProvider([rule]))
+    self.assertTrue(
+        jnp.array_equal(
+            model.apply({}, x, y, sizes), jax.lax.ragged_dot(x, y, sizes)
+        )
+    )
+
+  def test_ragged_dot_takes_the_whole_rule(self):
+    class Module(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, y, sizes, **options):
+        return jax.lax.ragged_dot(x, y, sizes, **options)
+
+    x = jax.random.normal(jax.random.key(0), (6, 32))
+    y = jax.random.normal(jax.random.key(1), (2, 32, 3))
+    sizes = jnp.array([2, 4], jnp.int32)
+    plain = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
+    settings = {
+        "weight_calibration_method": "absmax,0.5",
+        "act_calibration_method": "absmax,0.5",
+        "tile_size": 8,
+        "bwd_qtype": jnp.int8,
+        "bwd_calibration_method": "absmax,0.5",
+        "bwd_stochastic_rounding": "uniform",
+        "disable_channelwise_axes": True,
+    }
+
+    def grads(rule):
+      model = qwix_model.quantize_model(Module(), qt.QtProvider([rule]))
+      out, pull = jax.vjp(
+          lambda x, y: model.apply(
+              {}, x, y, sizes, rngs={"stochastic_rounding": jax.random.key(2)}
+          ),
+          x,
+          y,
+      )
+      return jax.tree.leaves((out, pull(out)))
+
+    usual = grads(plain)
+    for name, value in settings.items():
+      fields = {name: value}
+      if name.startswith("bwd_") and name != "bwd_qtype":
+        fields["bwd_qtype"] = jnp.int8
+        usual_here = grads(dataclasses.replace(plain, bwd_qtype=jnp.int8))
+      else:
+        usual_here = usual
+      changed = grads(dataclasses.replace(plain, **fields))
+      self.assertFalse(
+          all(jnp.array_equal(a, b) for a, b in zip(usual_here, changed)), name
+      )
+    model = qwix_model.quantize_model(Module(), qt.QtProvider([plain]))
+    with self.assertRaises(NotImplementedError):
+      model.apply({}, x, y, sizes, group_offset=jnp.zeros((1,), jnp.int32))
 
   def test_a_quantized_models_jnp_matmul_runs(self):
     # jnp.matmul passes dot_general its own options, which the intercepted
