@@ -252,6 +252,12 @@ def _dequantized(array: qarray.MaybeQArray) -> jax.Array:
   return qarray.dequantize(array) if isinstance(array, qarray.QArray) else array
 
 
+def _tile(tile_size: int | float | None) -> int | float | None:
+  """A config's tile size, None for none: a zero tiles nothing, as
+  `dot_general` reads it."""
+  return tile_size or None
+
+
 def _how(
     qtype: jax.typing.DTypeLike,
     channelwise_axes: tuple[int, ...],
@@ -259,10 +265,11 @@ def _how(
     tile_size: int | float | None,
     calibration_method: str,
 ) -> qarray.HowToQuantize:
+  tile = _tile(tile_size)
   return qarray.HowToQuantize(
       qtype=qtype,
       channelwise_axes=channelwise_axes,
-      tiled_axes={contracting_axis: tile_size} if tile_size else {},
+      tiled_axes={} if tile is None else {contracting_axis: tile},
       calibration_method=calibration_method,
   )
 
@@ -287,7 +294,7 @@ def _rows_product(
     y: qarray.MaybeQArray,
     g: qarray.MaybeQArray,
     group_sizes: jax.Array,
-    blocks: _Blocks,
+    tile_size: int | float | None,
     precision: jax.lax.PrecisionLike,
     preferred_element_type: jax.typing.DTypeLike | None,
 ) -> jax.Array:
@@ -304,7 +311,8 @@ def _rows_product(
     y: The residual of the forward's rows.
     g: The cotangent of the forward's result.
     group_sizes: The number of rows of each group.
-    blocks: The blocks of rows each holding one scale of each operand.
+    tile_size: The rows of each block holding one scale of each operand, of
+      a group's (`_tile`; None: the group).
     precision: The precision of the product.
     preferred_element_type: The dtype the product returns in.
 
@@ -328,6 +336,7 @@ def _rows_product(
         preferred_element_type=preferred_element_type,
     )
   (y_codes, y_scale), (g_codes, g_scale) = y_coded, g_coded
+  blocks = _blocks(group_sizes, len(y_codes), tile_size)
   accumulator, result = qarray.get_accumulator_and_result_type(
       *(
           codes if scale is None else qarray.QArray(codes, scale)
@@ -464,6 +473,7 @@ def ragged_dot_qt_bwd(
   ).astype(lhs_in.dtype)
 
   # drhs: [G, K, N] = lhs [M, K] @ g [M, N], contracted over a group's rows.
+  tile = _tile(config.drhs_tile_size)
   g_for_drhs, y = g, residual(config, lhs_in, lhs)
   if config.drhs_grad_qtype and numerics.should_quantize(g.dtype):
     if isinstance(y, qarray.QArray):
@@ -474,7 +484,7 @@ def ragged_dot_qt_bwd(
         config.drhs_grad_qtype,
         () if config.drhs_grad_disable_channelwise_axes else (1,),
         0,
-        config.drhs_tile_size,
+        tile,
         config.drhs_grad_calibration_method,
     )
     g_for_drhs = _quantize(
@@ -492,7 +502,7 @@ def ragged_dot_qt_bwd(
         config.drhs_residual_qtype,
         () if config.drhs_residual_disable_channelwise_axes else (1,),
         0,
-        config.drhs_tile_size,
+        tile,
         config.drhs_residual_calibration_method,
     )
     y = _quantize(
@@ -502,7 +512,7 @@ def ragged_dot_qt_bwd(
       y,
       g_for_drhs,
       group_sizes,
-      _blocks(group_sizes, len(g), config.drhs_tile_size),
+      tile,
       precision,
       preferred_element_type,
   ).astype(rhs_in.dtype)

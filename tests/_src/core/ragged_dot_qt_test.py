@@ -220,6 +220,12 @@ class RaggedDotQtTest(parameterized.TestCase):
           drhs_tile_size=0.5,
       ),
       dict(
+          testcase_name="bwd_tile_zero",
+          dlhs_grad_qtype=jnp.int8,
+          drhs_grad_qtype=jnp.int8,
+          drhs_tile_size=0,
+      ),
+      dict(
           testcase_name="residuals_quantized_apart",
           use_original_residuals=True,
           dlhs_grad_qtype=jnp.int8,
