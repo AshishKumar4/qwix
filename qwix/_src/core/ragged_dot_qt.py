@@ -423,15 +423,23 @@ def _rows_product(
   # The scales multiply in at least float32, as `ragged_dot_general`'s do.
   wide = jnp.promote_types(result, jnp.float32)
 
-  def each(scale: jax.Array) -> jax.Array:
+  def each(scale: jax.Array | None) -> jax.Array | None:
     # A scale of every row alike (a fixed range's) is every block's.
+    if scale is None:
+      return None
     return (scale if len(scale) == 1 else scale[blocks.first]).astype(wide)
 
+  # Each block's scales made apart from the product: XLA then fuses their
+  # multiply and the cast into the product's store, where scales it computes
+  # beside them keep a whole wide copy of the product.
+  y_scale, g_scale = jax.lax.optimization_barrier(
+      (each(y_scale), each(g_scale))
+  )
   out = out.astype(wide)
   if y_scale is not None:
-    out = out * each(y_scale)[:, :, None]
+    out = out * y_scale[:, :, None]
   if g_scale is not None:
-    out = out * each(g_scale)[:, None, :]
+    out = out * g_scale[:, None, :]
   if blocks.groups is not None:
     out = jax.ops.segment_sum(
         out, blocks.groups, num_segments=len(group_sizes)
