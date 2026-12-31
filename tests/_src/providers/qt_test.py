@@ -341,6 +341,13 @@ class QtTest(absltest.TestCase):
           all(jnp.array_equal(a, b) for a, b in zip(usual_here, changed)), name
       )
     model = qwix_model.quantize_model(Module(), qt.QtProvider([plain]))
+    placed = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    self.assertTrue(
+        jnp.array_equal(
+            model.apply({}, x, y, sizes, out_sharding=placed),
+            model.apply({}, x, y, sizes),
+        )
+    )
     with self.assertRaises(NotImplementedError):
       model.apply({}, x, y, sizes, group_offset=jnp.zeros((1,), jnp.int32))
 
