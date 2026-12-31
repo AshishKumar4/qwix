@@ -495,6 +495,19 @@ class QtTest(absltest.TestCase):
             False,
             False,
         ),
+        # A group's static scale comes back to each row at its own shape:
+        # the forward's tiles stand.
+        (
+            {
+                "tile_size": 8,
+                "act_static_scale": True,
+                "act_batch_axes": (0, 1),
+                "additional_qt_config": tiled
+                | {"use_original_residuals": False},
+            },
+            True,
+            True,
+        ),
         # A tile of every column, and a constant range, tile nothing.
         (
             {

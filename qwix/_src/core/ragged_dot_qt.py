@@ -299,12 +299,11 @@ class Grouped:
   """A collector of static statistics a rule averages over a grouped product's
   rows (`act_static_scale`, its batch axes holding the rows'), each group's own
   (`_collected`): `collect` averages a statistic of each group over calls, its
-  axis 0 the groups', and over the rows' other `axes`. Any other collector
-  takes the rows' statistics as a dot_general's takes its operand's
-  (`Averaged`)."""
+  axis 0 the groups', each row taking its group's back at the shape of its own.
+  Any other collector takes the rows' statistics as a dot_general's takes its
+  operand's (`Averaged`)."""
 
   collect: Callable[[dict[str, jax.Array]], dict[str, jax.Array]]
-  axes: tuple[int, ...] = ()
 
   def __call__(self, calibration: dict[str, jax.Array]) -> dict[str, jax.Array]:
     return self.collect(calibration)
@@ -482,12 +481,13 @@ def _drhs_residual_how(config: RaggedDotQtConfig) -> qarray.HowToQuantize:
 def _forward_tiled(config: RaggedDotQtConfig, depth: int) -> bool:
   """Whether the forward's quantized rows of `depth` columns hold tiles of
   them, as `qarray.get_tiled_axes` reads the scale's shape: a constant range is
-  the whole tensor's, a static scale averaged over the columns' tiles one
-  (`Grouped`, `Averaged`), and a tile of one column, or of all of them, none."""
+  the whole tensor's, a static scale a dot_general's way averaged over the
+  columns' tiles one (`Averaged`; a group's, `Grouped`, comes back to each row
+  at its own shape), and a tile of one column, or of all of them, none."""
   how = _lhs_how(config)
   tile = how.tiled_axes.get(1)
   collect = config.lhs_collect_quant_stat
-  averaged = isinstance(collect, (Grouped, Averaged)) and 1 in collect.axes
+  averaged = isinstance(collect, Averaged) and 1 in collect.axes
   if tile is None or _fixed(how) or averaged:
     return False
   count = depth // (round(depth * tile) if isinstance(tile, float) else tile)

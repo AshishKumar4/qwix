@@ -394,8 +394,7 @@ class QtProvider(qconfig.QuantizationProvider):
             lhs_collect_quant_stat = ragged_dot_qt.Grouped(
                 functools.partial(
                     self._update_and_get_quant_stat, f'{op_id}_lhs', others
-                ),
-                others,
+                )
             )
           else:
             lhs_collect_quant_stat = ragged_dot_qt.Averaged(
