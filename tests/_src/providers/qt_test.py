@@ -432,14 +432,25 @@ class QtTest(absltest.TestCase):
         jnp.array_equal(per_row, dynamic.apply({"params": params}, x, sizes))
     )
 
-  def test_grouped_rows_tiled_reads_the_rule_as_its_product_does(self):
+  def test_grouped_reads_read_the_rule_as_its_product_does(self):
     rule = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
     tiled = {"drhs_tile_size": 8, "drhs_residual_qtype": jnp.int8}
-    for fields, tiles in (
-        ({}, False),
-        ({"bwd_qtype": jnp.int8, "bwd_weight_grad_tile_size": 8}, True),
-        ({"bwd_qtype": jnp.int8, "bwd_weight_grad_tile_size": 0}, False),
-        ({"bwd_weight_grad_tile_size": 8}, False),
+    for fields, places, groups in (
+        # Each row's scale its own forward and back.
+        ({}, False, False),
+        ({"bwd_qtype": jnp.int8}, False, True),
+        ({"bwd_qtype": jnp.int8, "bwd_weight_grad_tile_size": 8}, True, True),
+        ({"bwd_qtype": jnp.int8, "bwd_weight_grad_tile_size": 0}, False, True),
+        ({"bwd_weight_grad_tile_size": 8}, False, False),
+        ({"disable_channelwise_axes": True}, False, True),
+        (
+            {
+                "act_calibration_method": "fixed,-1,1",
+                "disable_channelwise_axes": True,
+            },
+            False,
+            False,
+        ),
         (
             {
                 "additional_qt_config": {
@@ -448,16 +459,18 @@ class QtTest(absltest.TestCase):
                 }
             },
             True,
+            True,
         ),
         # The forward's rows quantized again: they reach the backward as
         # values, the rule quantizing no backward.
-        ({"additional_qt_config": tiled}, True),
-        # The forward's quantized rows reused, untiled: no tile.
+        ({"additional_qt_config": tiled}, True, True),
+        # The forward's quantized rows reused, untiled: no tile, no statistic.
         (
             {
                 "additional_qt_config": tiled
                 | {"use_original_residuals": False}
             },
+            False,
             False,
         ),
         # Tiled along the forward's contraction: values again.
@@ -468,13 +481,12 @@ class QtTest(absltest.TestCase):
                 | {"use_original_residuals": False},
             },
             True,
+            True,
         ),
     ):
       self.assertEqual(
-          qt.grouped_rows_tiled(
-              dataclasses.replace(rule, **fields), jnp.float32
-          ),
-          tiles,
+          qt.grouped_reads(dataclasses.replace(rule, **fields), jnp.float32),
+          (places, groups),
           fields,
       )
 

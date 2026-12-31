@@ -420,17 +420,56 @@ def _codes(
   return None if numerics.should_quantize(array.dtype) else (array, None)
 
 
-def tiles_rows(config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike) -> bool:
-  """Whether a grouped product of rows of `dtype` under `config` takes its
-  weight gradient's scales over tiles of a group's rows, as its backward does:
-  a tile, with the cotangent quantized, or the forward's rows quantized again
-  where they reach it as values (`dot_general_qt.get_residual_for_backward`:
-  unquantized, or quantized apart from the backward's axes). Only such a
-  product reads its rows' places (`ragged_dot_qt`'s `ordinals`)."""
-  if _tile(config.drhs_tile_size) is None:
-    return False
-  if config.drhs_grad_qtype:
-    return True
+def _lhs_how(config: RaggedDotQtConfig) -> qarray.HowToQuantize:
+  """How the forward quantizes the rows."""
+  return _how(
+      config.lhs_qtype,
+      () if config.lhs_disable_channelwise_axes else (0,),
+      1,
+      config.tile_size,
+      config.lhs_calibration_method,
+  )
+
+
+def _dlhs_grad_how(config: RaggedDotQtConfig) -> qarray.HowToQuantize:
+  """How the rows' gradient quantizes the cotangent."""
+  return _how(
+      config.dlhs_grad_qtype,
+      () if config.dlhs_grad_disable_channelwise_axes else (0,),
+      1,
+      config.dlhs_tile_size,
+      config.dlhs_grad_calibration_method,
+  )
+
+
+def _drhs_grad_how(config: RaggedDotQtConfig) -> qarray.HowToQuantize:
+  """How the matrices' gradient quantizes the cotangent."""
+  return _how(
+      config.drhs_grad_qtype,
+      () if config.drhs_grad_disable_channelwise_axes else (1,),
+      0,
+      config.drhs_tile_size,
+      config.drhs_grad_calibration_method,
+  )
+
+
+def _drhs_residual_how(config: RaggedDotQtConfig) -> qarray.HowToQuantize:
+  """How the matrices' gradient quantizes the forward's rows again."""
+  return _how(
+      config.drhs_residual_qtype,
+      () if config.drhs_residual_disable_channelwise_axes else (1,),
+      0,
+      config.drhs_tile_size,
+      config.drhs_residual_calibration_method,
+  )
+
+
+def _residual_quantized(
+    config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike
+) -> bool:
+  """Whether the matrices' gradient quantizes the forward's rows of `dtype`
+  again: they reach it as values (`dot_general_qt.get_residual_for_backward`:
+  unquantized, or quantized apart from its axes) and a residual qtype is set."""
   if not (config.drhs_residual_qtype and numerics.should_quantize(dtype)):
     return False
   kept = config.lhs_qtype and not (
@@ -440,6 +479,46 @@ def tiles_rows(config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike) -> bool:
       and config.lhs_qtype in ('mxfp8', 'mxfp4', 'nvfp4')
   )
   return not kept
+
+
+class Reads(NamedTuple):
+  """What a grouped product reads of its rows beside their values (`reads`).
+
+  Attributes:
+    places: Each group's tiles of its rows, taken in the order of the rows'
+      places (`ragged_dot_qt`'s `ordinals`) where they stand out of it.
+    groups: A statistic over each group's rows, a group's every row in one
+      product for it to be the group's.
+  """
+
+  places: bool
+  groups: bool
+
+
+def reads(config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike) -> Reads:
+  """What a grouped product of rows of `dtype` under `config` reads of them,
+  as its forward and backward quantize them (`Reads`): a tile of a group's
+  rows where the matrices' gradient quantizes the cotangent or the forward's
+  rows again over one; a statistic over a group's rows where a quantization of
+  them takes none a row, and no constant range, or a static scale averages
+  each group's (`Grouped`). The cotangent is taken to be of floats."""
+  hows = []
+  if config.lhs_qtype and numerics.should_quantize(dtype):
+    hows.append(_lhs_how(config))
+  if config.dlhs_grad_qtype:
+    hows.append(_dlhs_grad_how(config))
+  if config.drhs_grad_qtype:
+    hows.append(_drhs_grad_how(config))
+  requantized = _residual_quantized(config, dtype)
+  if requantized:
+    hows.append(_drhs_residual_how(config))
+  grouped = hows and isinstance(config.lhs_collect_quant_stat, Grouped)
+  return Reads(
+      places=_tile(config.drhs_tile_size) is not None
+      and bool(config.drhs_grad_qtype or requantized),
+      groups=bool(grouped)
+      or any(0 not in how.channelwise_axes and not _fixed(how) for how in hows),
+  )
 
 
 def _rows_product(
@@ -607,13 +686,7 @@ def ragged_dot_qt_bwd(
       )
       g_for_dlhs = g * y.scale[groups if len(y.scale) > 1 else 0 * groups, 0]
       y = y.qvalue
-    how = _how(
-        config.dlhs_grad_qtype,
-        () if config.dlhs_grad_disable_channelwise_axes else (0,),
-        1,
-        config.dlhs_tile_size,
-        config.dlhs_grad_calibration_method,
-    )
+    how = _dlhs_grad_how(config)
     g_for_dlhs = _quantize(
         g_for_dlhs,
         _calibrate_rows(g_for_dlhs, how, group_sizes, over),
@@ -652,13 +725,7 @@ def ragged_dot_qt_bwd(
       assert y.zero_point is None and y.qtype == y.qvalue.dtype
       g_for_drhs = g * y.scale
       y = y.qvalue
-    how = _how(
-        config.drhs_grad_qtype,
-        () if config.drhs_grad_disable_channelwise_axes else (1,),
-        0,
-        tile,
-        config.drhs_grad_calibration_method,
-    )
+    how = _drhs_grad_how(config)
     g_for_drhs = _quantize(
         g_for_drhs,
         _calibrate_rows(g_for_drhs, how, group_sizes, over, ordinals),
@@ -670,13 +737,7 @@ def ragged_dot_qt_bwd(
       and config.drhs_residual_qtype
       and numerics.should_quantize(y.dtype)
   ):
-    how = _how(
-        config.drhs_residual_qtype,
-        () if config.drhs_residual_disable_channelwise_axes else (1,),
-        0,
-        tile,
-        config.drhs_residual_calibration_method,
-    )
+    how = _drhs_residual_how(config)
     y = _quantize(
         y,
         _calibrate_rows(y, how, group_sizes, over, ordinals),
@@ -788,13 +849,7 @@ def ragged_dot_qt(
   lhs, rhs = (_varied(operand, varying) for operand in (lhs, rhs))
   lhs_calibration = rhs_calibration = None
   if config.lhs_qtype and numerics.should_quantize(lhs.dtype):
-    how = _how(
-        config.lhs_qtype,
-        () if config.lhs_disable_channelwise_axes else (0,),
-        1,
-        config.tile_size,
-        config.lhs_calibration_method,
-    )
+    how = _lhs_how(config)
     lhs_calibration = _calibrate_rows(lhs, how, group_sizes, over)
     collect = config.lhs_collect_quant_stat
     if isinstance(collect, Grouped) and not _fixed(how):
