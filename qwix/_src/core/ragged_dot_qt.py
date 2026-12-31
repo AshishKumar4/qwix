@@ -287,9 +287,9 @@ def ragged_dot_qt_bwd(
     )
   # Both scales run along the contracted rows, so each value takes its own
   # before the sum, which XLA fuses into the product.
-  y, g_for_drhs = _dequantized(y), _dequantized(g_for_drhs)
+  g_for_drhs = _dequantized(g_for_drhs)
   drhs = ragged_dot.ragged_dot_general(
-      y.astype(jnp.promote_types(y.dtype, g_for_drhs.dtype)),
+      _dequantized(y).astype(g_for_drhs.dtype),
       g_for_drhs,
       group_sizes,
       dimension_numbers=_DRHS_DIMENSION_NUMBERS,
