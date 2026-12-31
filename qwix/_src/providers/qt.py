@@ -263,7 +263,9 @@ class QtProvider(qconfig.QuantizationProvider):
         precision,
         preferred_element_type,
         # Read, and kept for the backward, by a product that tiles its rows.
-        row_ordinals if ragged_dot_qt.reads(config, lhs.dtype).places else None,
+        row_ordinals
+        if ragged_dot_qt.reads(config, lhs.dtype, lhs.shape[-1]).places
+        else None,
     )
     if out_sharding is None:
       return out
@@ -467,9 +469,10 @@ class QtProvider(qconfig.QuantizationProvider):
 
 
 def grouped_reads(
-    rule: QtRule, dtype: jax.typing.DTypeLike
+    rule: QtRule, dtype: jax.typing.DTypeLike, depth: int
 ) -> ragged_dot_qt.Reads:
-  """What a grouped product under `rule` over rows of `dtype` reads of them
+  """What a grouped product under `rule` over rows of `dtype` and `depth`
+  columns reads of them
   beside their values (`ragged_dot_qt.reads`), from the config the provider
   makes the product: a caller gives the rows' places (`QtProvider.ragged_dot`'s
   `row_ordinals`) only to a product that reads them, and every row of a group
@@ -479,8 +482,9 @@ def grouped_reads(
   config = QtProvider([])._create_dot_general_qt_config(
       dataclasses.replace(rule, bwd_stochastic_rounding=None),
       '',
-      jax.ShapeDtypeStruct((1, 1), dtype),  # pyrefly: ignore[bad-argument-type]
+      # pyrefly: ignore[bad-argument-type]
+      jax.ShapeDtypeStruct((1, depth), dtype),
       None,  # pyrefly: ignore[bad-argument-type]
       grouped=True,
   )
-  return ragged_dot_qt.reads(config, dtype)
+  return ragged_dot_qt.reads(config, dtype, depth)

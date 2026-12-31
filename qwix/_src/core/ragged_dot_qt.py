@@ -464,17 +464,30 @@ def _drhs_residual_how(config: RaggedDotQtConfig) -> qarray.HowToQuantize:
   )
 
 
+def _forward_tiled(config: RaggedDotQtConfig, depth: int) -> bool:
+  """Whether the forward's quantized rows of `depth` columns hold tiles of
+  them, as `qarray.get_tiled_axes` reads the scale's shape: a constant range is
+  the whole tensor's, and a tile of one column, or of all of them, is none."""
+  how = _lhs_how(config)
+  tile = how.tiled_axes.get(1)
+  if tile is None or _fixed(how):
+    return False
+  count = depth // (round(depth * tile) if isinstance(tile, float) else tile)
+  return count not in (1, depth)
+
+
 def _residual_quantized(
-    config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike
+    config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike, depth: int
 ) -> bool:
   """Whether the matrices' gradient quantizes the forward's rows of `dtype`
-  again: they reach it as values (`dot_general_qt.get_residual_for_backward`:
-  unquantized, or quantized apart from its axes) and a residual qtype is set."""
+  and `depth` columns again: they reach it as values
+  (`dot_general_qt.get_residual_for_backward`: unquantized, or quantized
+  apart from its axes) and a residual qtype is set."""
   if not (config.drhs_residual_qtype and numerics.should_quantize(dtype)):
     return False
   kept = config.lhs_qtype and not (
       config.use_original_residuals
-      or _tile(config.tile_size) is not None
+      or _forward_tiled(config, depth)
       or isinstance(config.lhs_qtype, str)
       and config.lhs_qtype in ('mxfp8', 'mxfp4', 'nvfp4')
   )
@@ -495,8 +508,11 @@ class Reads(NamedTuple):
   groups: bool
 
 
-def reads(config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike) -> Reads:
-  """What a grouped product of rows of `dtype` under `config` reads of them,
+def reads(
+    config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike, depth: int
+) -> Reads:
+  """What a grouped product of rows of `dtype` and `depth` columns under
+  `config` reads of them,
   as its forward and backward quantize them (`Reads`): a tile of a group's
   rows where the matrices' gradient quantizes the cotangent or the forward's
   rows again over one; a statistic over a group's rows where a quantization of
@@ -509,7 +525,7 @@ def reads(config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike) -> Reads:
     hows.append(_dlhs_grad_how(config))
   if config.drhs_grad_qtype:
     hows.append(_drhs_grad_how(config))
-  requantized = _residual_quantized(config, dtype)
+  requantized = _residual_quantized(config, dtype, depth)
   if requantized:
     hows.append(_drhs_residual_how(config))
   grouped = hows and isinstance(config.lhs_collect_quant_stat, Grouped)

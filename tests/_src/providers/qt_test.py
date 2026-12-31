@@ -483,10 +483,30 @@ class QtTest(absltest.TestCase):
             True,
             True,
         ),
+        # A tile of every column, and a constant range, tile nothing.
+        (
+            {
+                "tile_size": 32,
+                "additional_qt_config": tiled
+                | {"use_original_residuals": False},
+            },
+            False,
+            False,
+        ),
+        (
+            {
+                "tile_size": 8,
+                "act_calibration_method": "fixed,-1,1",
+                "additional_qt_config": tiled
+                | {"use_original_residuals": False},
+            },
+            False,
+            False,
+        ),
     ):
       held = qt.QtProvider([])._init_rule(dataclasses.replace(rule, **fields))
       self.assertEqual(
-          qt.grouped_reads(held, jnp.float32), (places, groups), fields
+          qt.grouped_reads(held, jnp.float32, 32), (places, groups), fields
       )
 
   def test_a_quantized_models_jnp_matmul_runs(self):
