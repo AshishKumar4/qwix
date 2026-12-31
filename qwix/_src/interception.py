@@ -158,24 +158,15 @@ def wrap_func_intercepted(
   def wrapper(*args, **kwargs):
     interceptor = _preprocess_interceptor(get_interceptor(), disable_jit)
     # If the interceptor is already active for the current thread or
-    # should_intercept() returns False, return the original function. Where a
-    # suspension (disable_interception) turned it off, this explicit call of its
-    # own scope (a separately applied model reusing its provider) resumes it
-    # while the call runs; where its own replacement did, it stays off.
-    resumed = interception_manager.is_active(interceptor)
-    if (
-        resumed and not interception_manager.is_suspended(interceptor)
-    ) or not should_intercept():
+    # should_intercept() returns False, return the original function.
+    if interception_manager.is_active(interceptor) or not should_intercept():
       return func(*args, **kwargs)
 
     # Apply the input transform.
     args, kwargs = input_transform(args, kwargs)
 
     # Scope the function execution within active interception.
-    if resumed:
-      interception_manager.resume(interceptor)
-    else:
-      interception_manager.activate_interceptor(interceptor)
+    interception_manager.activate_interceptor(interceptor)
     context_manager = (
         jax.disable_jit()
         if (not jax.config.jax_disable_jit and disable_jit)  # pyrefly: ignore[missing-attribute]
@@ -185,10 +176,7 @@ def wrap_func_intercepted(
       with context_manager:
         output = func(*args, **kwargs)
     finally:
-      if resumed:
-        interception_manager.suspend_again(interceptor)
-      else:
-        interception_manager.deactivate_interceptor(interceptor)
+      interception_manager.deactivate_interceptor(interceptor)
 
     # Apply the output transform.
     return output_transform(output)
@@ -243,14 +231,6 @@ class _InterceptionManager:
     # value enabled is True.
     self._intercepted_threads: dict[tuple[int, int], bool] = {}
 
-    # The (thread_id, interceptor_id) pairs disable_interception turned off: a
-    # suspension, which an explicit call of the interceptor's own scope within
-    # it lifts for that call (wrap_func_intercepted, resume), where one its own
-    # replacement turned off stays off (non-recursive interception); and each
-    # such resumption in order, which names its scope (active_ids).
-    self._suspended: set[tuple[int, int]] = set()
-    self._resumed: list[tuple[int, int]] = []
-
   def is_active(self, interceptor: Interceptor) -> bool:
     """Returns whether the interceptor is active for the current thread."""
     this_thread = threading.get_ident()
@@ -268,7 +248,7 @@ class _InterceptionManager:
     with self._lock:
       ids = tuple(
           iid
-          for thread, iid in (*self._intercepted_threads, *self._resumed)
+          for thread, iid in self._intercepted_threads
           if thread == this_thread
       )
     return ids or None
@@ -450,7 +430,6 @@ class _InterceptionManager:
       for (tid, iid), enabled in self._intercepted_threads.items():
         if tid == this_thread and enabled:
           self._intercepted_threads[(tid, iid)] = False
-          self._suspended.add((tid, iid))
           disabled_interceptor_ids.append(iid)
     return disabled_interceptor_ids
 
@@ -462,30 +441,6 @@ class _InterceptionManager:
         if self._intercepted_threads[(this_thread, iid)]:
           raise ValueError(f"{iid} is already enabled for {this_thread}.")
         self._intercepted_threads[(this_thread, iid)] = True
-        self._suspended.discard((this_thread, iid))
-
-  def is_suspended(self, interceptor: Interceptor) -> bool:
-    """Returns whether disable_interception turned the interceptor off for the current thread."""
-    with self._lock:
-      return (threading.get_ident(), interceptor.id) in self._suspended
-
-  def resume(self, interceptor: Interceptor):
-    """Enables a suspended interceptor for the current thread for an explicit call of its own scope."""
-    key = (threading.get_ident(), interceptor.id)
-    with self._lock:
-      if key not in self._suspended:
-        raise ValueError(f"{key[1]} is not suspended for {key[0]}.")
-      self._suspended.discard(key)
-      self._intercepted_threads[key] = True
-      self._resumed.append(key)
-
-  def suspend_again(self, interceptor: Interceptor):
-    """Undoes the latest resume of the interceptor as the call it resumed for ends."""
-    key = (threading.get_ident(), interceptor.id)
-    with self._lock:
-      del self._resumed[len(self._resumed) - 1 - self._resumed[::-1].index(key)]
-      self._intercepted_threads[key] = False
-      self._suspended.add(key)
 
 
 interception_manager = _InterceptionManager()
