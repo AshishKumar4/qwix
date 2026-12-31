@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import inspect
 
 from absl.testing import absltest
 from flax import linen as nn
@@ -290,8 +291,14 @@ class QtTest(absltest.TestCase):
     sizes = jnp.array([2, 4], jnp.int32)
     rule = qt.QtRule(module_path="another", weight_qtype=jnp.int8)
     model = qwix_model.quantize_model(Module(), qt.QtProvider([rule]))
-    # The caller's options alone: none, as a JAX without `out_sharding` takes.
-    for options in ({}, {"out_sharding": None}):
+    # The caller's options alone: none, as a JAX without `out_sharding` takes,
+    # and a placement where JAX's takes one.
+    arms = [{}]
+    if "out_sharding" in inspect.signature(jax.lax.ragged_dot).parameters:
+      arms.append({
+          "out_sharding": jax.sharding.SingleDeviceSharding(jax.devices()[0])
+      })
+    for options in arms:
       self.assertTrue(
           jnp.array_equal(
               model.apply({}, x, y, sizes, **options),
