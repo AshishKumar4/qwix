@@ -227,11 +227,10 @@ class QtProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       group_offset: jax.Array | None = None,
-      *,
-      out_sharding=None,
       **kwargs: Any,
   ) -> jax.Array:
-    """QT ragged_dot."""
+    """QT ragged_dot: an unquantized one takes the caller's options as given,
+    and a quantized one is placed where the caller's `out_sharding` says."""
     rule, op_id = self._get_current_rule_and_op_id('ragged_dot')
     if rule is None or rule.weight_qtype is None:
       return jax.lax.ragged_dot(
@@ -241,13 +240,13 @@ class QtProvider(qconfig.QuantizationProvider):
           precision=precision,
           preferred_element_type=preferred_element_type,
           group_offset=group_offset,
-          out_sharding=out_sharding,
           **kwargs,
       )
     if group_offset is not None:
       raise NotImplementedError(
           'Quantized ragged_dot does not support group_offset.'
       )
+    out_sharding = kwargs.pop('out_sharding', None)
     qconfig.check_unsupported_options('Quantized ragged_dot', kwargs)
     config = self._create_dot_general_qt_config(
         rule, op_id, lhs, rhs, grouped=True  # pyrefly: ignore[bad-argument-type]

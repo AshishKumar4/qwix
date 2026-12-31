@@ -282,19 +282,22 @@ class QtTest(absltest.TestCase):
     class Module(nn.Module):
 
       @nn.compact
-      def __call__(self, x, y, sizes):
-        return jax.lax.ragged_dot(x, y, sizes, out_sharding=None)
+      def __call__(self, x, y, sizes, **options):
+        return jax.lax.ragged_dot(x, y, sizes, **options)
 
     x = jax.random.normal(jax.random.key(0), (6, 4))
     y = jax.random.normal(jax.random.key(1), (2, 4, 3))
     sizes = jnp.array([2, 4], jnp.int32)
     rule = qt.QtRule(module_path="another", weight_qtype=jnp.int8)
     model = qwix_model.quantize_model(Module(), qt.QtProvider([rule]))
-    self.assertTrue(
-        jnp.array_equal(
-            model.apply({}, x, y, sizes), jax.lax.ragged_dot(x, y, sizes)
-        )
-    )
+    # The caller's options alone: none, as a JAX without `out_sharding` takes.
+    for options in ({}, {"out_sharding": None}):
+      self.assertTrue(
+          jnp.array_equal(
+              model.apply({}, x, y, sizes, **options),
+              jax.lax.ragged_dot(x, y, sizes),
+          )
+      )
 
   def test_ragged_dot_takes_the_whole_rule(self):
     class Module(nn.Module):
