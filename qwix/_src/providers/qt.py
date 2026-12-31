@@ -77,6 +77,34 @@ def _checked_axes(axes: Collection[int], ndim: int) -> tuple[int, ...]:
   return checked
 
 
+def _weight_grad_tile(
+    rule: QtRule, is_weight: bool
+) -> int | float | None:
+  """The tile a weight's gradient takes its scales over under `rule`, before
+  its `additional_qt_config`: the rule's where it quantizes the backward."""
+  if rule.bwd_qtype is None or not is_weight:
+    return None
+  return rule.bwd_weight_grad_tile_size
+
+
+def tiles_grouped_rows(rule: QtRule) -> bool:
+  """Whether a grouped product (ragged_dot) under `rule` takes its weight
+  gradient's scales over tiles of a group's rows, as `QtProvider` configures
+  it, its `additional_qt_config` last: a tile, with the cotangent or the
+  residual of the weight's gradient quantized. Such a product reads its rows in
+  their order (`rows_split_over`)."""
+  config = dot_general_qt.DotGeneralQtConfig(
+      drhs_grad_qtype=rule.bwd_qtype,
+      drhs_tile_size=_weight_grad_tile(rule, True),
+  )
+  if rule.additional_qt_config:
+    config = dataclasses.replace(config, **rule.additional_qt_config)
+  return ragged_dot_qt.tile_of(config.drhs_tile_size) is not None and (
+      config.drhs_grad_qtype is not None
+      or config.drhs_residual_qtype is not None
+  )
+
+
 class QtProvider(qconfig.QuantizationProvider):
   """Quantization provider for Quantized Training (QT)."""
 
@@ -405,15 +433,11 @@ class QtProvider(qconfig.QuantizationProvider):
         )
 
     # bwd config, which is only enabled when bwd_qtype is set.
-    dlhs_tile_size = None
-    drhs_tile_size = None
+    dlhs_tile_size = _weight_grad_tile(rule, lhs_is_weight)
+    drhs_tile_size = _weight_grad_tile(rule, rhs_is_weight)
     bwd_stochastic_rounding_noise_fn = None
 
     if rule.bwd_qtype is not None:
-      if lhs_is_weight:
-        dlhs_tile_size = rule.bwd_weight_grad_tile_size
-      if rhs_is_weight:
-        drhs_tile_size = rule.bwd_weight_grad_tile_size
       if rule.bwd_stochastic_rounding is not None:
         bwd_stochastic_rounding_noise_fn = stochastic_rounding.get_noise_fn(
             method=rule.bwd_stochastic_rounding,
