@@ -22,6 +22,7 @@ depend on which groups share the call.
 
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -48,7 +49,7 @@ _DRHS_DIMENSION_NUMBERS = jax.lax.RaggedDotDimensionNumbers(
 
 # A context JAX keys its traces and compiles on: a function jitted outside it
 # is traced again within it, its collectives its own.
-_ROWS_SPLIT_OVER = jax.make_user_context(())
+_ROWS_SPLIT_OVER = contextvars.ContextVar("rows_split_over", default=())
 
 
 @contextlib.contextmanager
@@ -60,8 +61,11 @@ def rows_split_over(axes: Sequence[str]) -> Iterator[None]:
   device's share, as the product over all of them takes it, a collective over
   `axes` each, forward and backward. A group's tiles are its rows' over every
   device, a tile's size its whole group's where it is a share."""
-  with _ROWS_SPLIT_OVER(tuple(axes)):
+  token = _ROWS_SPLIT_OVER.set(tuple(axes))
+  try:
     yield
+  finally:
+    _ROWS_SPLIT_OVER.reset(token)
 
 
 class _Blocks(NamedTuple):
@@ -874,7 +878,7 @@ def ragged_dot_qt(
     Each row times its group's matrix, [M, N].
   """
   # Read as the product is traced: its backward, traced later, reads it so.
-  over = _ROWS_SPLIT_OVER.value
+  over = _ROWS_SPLIT_OVER.get()
   # Under a shard_map that checks how values vary over its manual axes, an
   # operand the same on every device the others vary over enters the product
   # varying over them too, as `jax.lax.ragged_dot`'s own do: its gradient, each
