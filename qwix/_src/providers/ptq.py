@@ -28,6 +28,7 @@ from qwix._src.core import dot
 from qwix._src.core import dot_general
 from qwix._src.core import einsum
 from qwix._src.core import qarray
+from qwix._src.core import ragged_dot
 from qwix._src.utils import flax_util
 
 ArrayTypeVar = TypeVar('ArrayTypeVar', jax.Array, qarray.QArray)
@@ -87,6 +88,7 @@ def _ptq_options(provider) -> tuple[()] | None:  # pylint: disable=protected-acc
       (provider._qarray_module, qarray),
       (provider._dot_general_fn, dot_general.dot_general),
       (provider._einsum_fn, einsum.einsum),
+      (provider._ragged_dot_fn, ragged_dot.ragged_dot),
       (provider._conv_general_dilated_fn, conv_general.conv_general_dilated),
   )
   return () if all(given is own for given, own in routines) else None
@@ -119,12 +121,14 @@ class PtqProvider(qconfig.QuantizationProvider):
       _dot_general_fn=dot_general.dot_general,
       _einsum_fn=einsum.einsum,
       _conv_general_dilated_fn=conv_general.conv_general_dilated,
+      _ragged_dot_fn=ragged_dot.ragged_dot,
   ):
     """Initializes the PTQ provider."""
     super().__init__(rules, disable_jit=disable_jit)
     self._qarray_module = _qarray_module
     self._dot_general_fn = _dot_general_fn
     self._einsum_fn = _einsum_fn
+    self._ragged_dot_fn = _ragged_dot_fn
     self._conv_general_dilated_fn = _conv_general_dilated_fn
 
   def _dispatch_options(self) -> tuple[Any, ...] | None:
@@ -263,6 +267,97 @@ class PtqProvider(qconfig.QuantizationProvider):
           lhs, lhs_how, rule, op_id + '_lhs', _qarray_module=self._qarray_module  # pyrefly: ignore[unsupported-operation]
       )
     return self._einsum_fn(einsum_str, lhs, rhs)
+
+  def ragged_dot(
+      self,
+      lhs: jax.Array,
+      rhs: jax.Array | WithAux[qarray.QArray],
+      group_sizes: jax.Array,
+      precision: jax.lax.PrecisionLike = None,
+      preferred_element_type: jax.typing.DTypeLike | None = None,
+      group_offset: jax.Array | None = None,
+      row_ordinals: jax.Array | None = None,
+      rows_split_over: Sequence[str] = (),
+      **kwargs: Any,
+  ) -> jax.Array:
+    """PTQ ragged_dot, a grouped product's (`jax.lax.ragged_dot`: rows `[m, k]`
+    sorted by group, a matrix `[g, k, n]` a group): its weight quantized each
+    group's matrix by its own columns, as a dot_general's each of its own, and
+    stored quantized as its other weights are; its rows, where the rule
+    quantizes activations, each by its own range. An unquantized one takes the
+    caller's options as given. A row's scale is its own, never its group's, so
+    the rows' places in their tiles' order (`row_ordinals`) and the manual axes
+    they are split over (`rows_split_over`), which the QT provider's statistics
+    read, change nothing here."""
+    del row_ordinals, rows_split_over
+    rule, op_id = self._get_current_rule_and_op_id('ragged_dot')
+    if rule is None or rule.weight_qtype is None:
+      return jax.lax.ragged_dot(
+          lhs,
+          rhs,  # pyrefly: ignore[bad-argument-type]
+          group_sizes,
+          precision=precision,
+          preferred_element_type=preferred_element_type,
+          group_offset=group_offset,
+          **kwargs,
+      )
+    if group_offset is not None:
+      raise NotImplementedError('PTQ ragged_dot does not support group_offset.')
+    out_sharding = kwargs.pop('out_sharding', None)
+    qconfig.check_unsupported_options('PTQ ragged_dot', kwargs)
+
+    # A group's matrix contracts its rows' depth (`ragged_dot.ragged_dot`'s
+    # dimension numbers): its group and columns are channels, as a
+    # dot_general's batch-free operand's are.
+    get_how_to_quantize = functools.partial(
+        dot_general.get_how_to_quantize,
+        dimension_numbers=(((1,), (1,)), ((), ())),
+        ndims=(len(lhs.shape), len(rhs.shape)),
+        tile_size=rule.tile_size,
+    )
+
+    # Prepare rhs.
+    if isinstance(rhs, WithAux):  # weight, already quantized
+      rhs = rhs.array  # pyrefly: ignore[bad-assignment]
+    elif weight_name := flax_util.find_param(rhs):  # weight, not quantized
+      rhs_how = get_how_to_quantize(
+          for_lhs=False,
+          qtype=rule.weight_qtype,
+          calibration_method=rule.weight_calibration_method,
+      )
+      rhs = create_quantized_param(  # pyrefly: ignore[bad-assignment]
+          weight_name, rhs, rhs_how, _qarray_module=self._qarray_module
+      ).array
+    elif rule.act_qtype is not None:  # act
+      rhs_how = get_how_to_quantize(
+          for_lhs=False,
+          qtype=rule.act_qtype,
+          calibration_method=rule.act_calibration_method,
+      )
+      rhs = quantize_act(  # pyrefly: ignore[bad-assignment]
+          rhs, rhs_how, rule, op_id + '_rhs', _qarray_module=self._qarray_module  # pyrefly: ignore[unsupported-operation]
+      )
+
+    # Prepare lhs.
+    if rule.act_qtype is not None:
+      lhs_how = get_how_to_quantize(
+          for_lhs=True,
+          qtype=rule.act_qtype,
+          calibration_method=rule.act_calibration_method,
+      )
+      lhs = quantize_act(  # pyrefly: ignore[bad-assignment]
+          lhs, lhs_how, rule, op_id + '_lhs', _qarray_module=self._qarray_module  # pyrefly: ignore[unsupported-operation]
+      )
+    out = self._ragged_dot_fn(
+        lhs,
+        rhs,  # pyrefly: ignore[bad-argument-type]
+        group_sizes,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+    )
+    if out_sharding is None:
+      return out
+    return jax.lax.with_sharding_constraint(out, out_sharding)
 
   def conv_general_dilated(
       self,
@@ -438,6 +533,7 @@ class PtqProvider(qconfig.QuantizationProvider):
         'jax.numpy.asarray': self.asarray,
         'jax.numpy.dot': self.dot,
         'jax.numpy.einsum': self.einsum,
+        'jax.lax.ragged_dot': self.ragged_dot,
         'flax.linen.Module.param': self.nn_param,
         'flax.linen.dtypes.promote_dtype': self.promote_dtype,
         'flax.nnx.nn.dtypes.promote_dtype': self.promote_dtype,

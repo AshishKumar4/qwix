@@ -85,6 +85,84 @@ class PtqTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       ptq_dense.apply({"params": orig_params}, model_input)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="weights", act_qtype=None, tile_size=None),
+      dict(testcase_name="weights_tiled", act_qtype=None, tile_size=8),
+      dict(testcase_name="weights_and_rows", act_qtype=jnp.int8, tile_size=None),
+  )
+  def test_nn_ptq_ragged_dot(self, act_qtype, tile_size):
+    """A grouped product's weight is stored quantized, each group's matrix by
+    its own columns, and each group's rows multiply it as a dot_general of
+    that matrix and those rows under the same rule computes them."""
+
+    class Grouped(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, group_sizes):
+        kernel = self.param(
+            "kernel", nn.initializers.normal(), (3, 16, 8), jnp.float32
+        )
+        return jax.lax.ragged_dot(x, kernel, group_sizes)
+
+    class Each(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        kernel = self.param(
+            "kernel", nn.initializers.normal(), (16, 8), jnp.float32
+        )
+        return jax.lax.dot_general(x, kernel, (((1,), (0,)), ((), ())))
+
+    rules = [
+        qconfig.QuantizationRule(
+            module_path=".*",
+            weight_qtype=jnp.int8,
+            act_qtype=act_qtype,
+            tile_size=tile_size,
+        )
+    ]
+    sizes = jnp.array([5, 0, 7], jnp.int32)
+    x = jax.random.normal(jax.random.key(1), (12, 16), jnp.float32) * jnp.repeat(
+        jnp.array([1.0, 1.0, 8.0]), sizes, total_repeat_length=12
+    )[:, None]
+    grouped = qwix_model.quantize_model(Grouped(), ptq.PtqProvider(rules))
+    params = grouped.init(jax.random.key(0), x, sizes)["params"]
+    stored = nn.unbox(params)["kernel"]
+    self.assertIsInstance(stored, ptq.WithAux)
+    self.assertEqual(stored.array.qvalue.dtype, jnp.int8)
+    self.assertEqual(stored.array.qvalue.shape, (3, 16, 8))
+
+    # Weights quantized from the float ones give the same stored weight.
+    plain = nn.unbox(Grouped().init(jax.random.key(0), x, sizes)["params"])
+    abstract = jax.eval_shape(grouped.init, jax.random.key(0), x, sizes)
+    quantized = ptq.quantize_params(plain, abstract["params"])
+    jax.tree.map(
+        lambda a, b: self.assertTrue(jnp.array_equal(a, b)),
+        quantized,
+        nn.unbox(params),
+    )
+    out = grouped.apply({"params": quantized}, x, sizes)
+
+    each = qwix_model.quantize_model(Each(), ptq.PtqProvider(rules))
+    starts = [0, 5, 5, 12]
+    for group in range(3):
+      rows = x[starts[group] : starts[group + 1]]
+      if not rows.shape[0]:
+        continue
+      matrix = {"kernel": plain["kernel"][group]}
+      want = each.apply(
+          {"params": ptq.quantize_params(
+              matrix,
+              jax.eval_shape(each.init, jax.random.key(0), rows)["params"],
+          )},
+          rows,
+      )
+      self.assertTrue(
+          jnp.allclose(out[starts[group] : starts[group + 1]], want,
+                       rtol=1e-5, atol=1e-5),
+          group,
+      )
+
   @parameterized.parameters("absmax", "minmax", "rms,7")
   def test_nn_srq(self, act_calibration_method):
     dense = nn.Dense(features=5)

@@ -14,4 +14,4 @@
 
 """Current Qwix version at head on Github."""
 
-__version__ = "0.1.8.post12"
+__version__ = "0.1.8.post13"
