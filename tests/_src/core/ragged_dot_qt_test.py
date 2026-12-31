@@ -340,7 +340,18 @@ class RaggedDotQtTest(parameterized.TestCase):
         jax.ShapeDtypeStruct((8, 64, 128), jnp.bfloat16),
         jax.ShapeDtypeStruct((8,), jnp.int32),
     )
-    products = _products(jaxpr.jaxpr)
+    # A product of ones contracts nothing: it lays each group's scales on its
+    # rows (`ragged_dot._apply_group_channelwise_scale`).
+    products = [
+        eqn
+        for eqn in _products(jaxpr.jaxpr)
+        if any(
+            eqn.invars[0].aval.shape[axis] > 1
+            for axis in eqn.params[
+                "ragged_dot_dimension_numbers"
+            ].dot_dimension_numbers[0][0]
+        )
+    ]
     self.assertGreaterEqual(len(products), 3)
     for eqn in products:
       self.assertEqual(
