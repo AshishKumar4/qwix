@@ -66,6 +66,15 @@ class RaggedDotTest(parameterized.TestCase):
           expected_mae=0.08,
       ),
       dict(
+          testcase_name='nf4',
+          lhs_shape=(128, 256),
+          lhs_how=qarray.HowToQuantize(qtype=jnp.int8, channelwise_axes=(0,)),
+          rhs_shape=(4, 256, 64),
+          rhs_how=qarray.HowToQuantize(qtype='nf4', channelwise_axes=(0, 2)),
+          group_sizes=(128, 100, 0, 28),
+          expected_mae=0.12,
+      ),
+      dict(
           testcase_name='rhs_group_and_out_channelwise',
           lhs_shape=(128, 256),
           lhs_how=qarray.HowToQuantize(
