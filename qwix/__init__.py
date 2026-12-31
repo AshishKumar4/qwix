@@ -24,7 +24,6 @@ from qwix._src.core.dot_general import dot_general
 from qwix._src.core.einsum import einsum
 from qwix._src.core.qarray import QArray, dequantize, quantize_api as quantize
 from qwix._src.core.ragged_dot import ragged_dot, ragged_dot_general
-from qwix._src.core.ragged_dot_qt import rows_ordered_by
 from qwix._src.core.ragged_dot_qt import rows_split_over
 from qwix._src.interception import active_interception_token
 from qwix._src.model import is_quantized, quantize_model

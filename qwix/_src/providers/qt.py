@@ -227,10 +227,14 @@ class QtProvider(qconfig.QuantizationProvider):
       precision: jax.lax.PrecisionLike = None,
       preferred_element_type: jax.typing.DTypeLike | None = None,
       group_offset: jax.Array | None = None,
+      row_ordinals: jax.Array | None = None,
       **kwargs: Any,
   ) -> jax.Array:
     """QT ragged_dot: an unquantized one takes the caller's options as given,
-    and a quantized one is placed where the caller's `out_sharding` says."""
+    and a quantized one is placed where the caller's `out_sharding` says, its
+    rows' places in their tiles' order `row_ordinals` where they stand out of
+    it (`ragged_dot_qt.ragged_dot_qt`'s `ordinals`), which an unquantized one,
+    holding no tiles, has no use for."""
     rule, op_id = self._get_current_rule_and_op_id('ragged_dot')
     if rule is None or rule.weight_qtype is None:
       return jax.lax.ragged_dot(
@@ -252,7 +256,13 @@ class QtProvider(qconfig.QuantizationProvider):
         rule, op_id, lhs, rhs, grouped=True  # pyrefly: ignore[bad-argument-type]
     )
     out = ragged_dot_qt.ragged_dot_qt(
-        lhs, rhs, group_sizes, config, precision, preferred_element_type
+        lhs,
+        rhs,
+        group_sizes,
+        config,
+        precision,
+        preferred_element_type,
+        row_ordinals,
     )
     if out_sharding is None:
       return out

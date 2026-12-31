@@ -329,8 +329,8 @@ class RaggedDotQtTest(parameterized.TestCase):
   def test_rows_out_of_order_tile_in_their_order(self, drhs_tile_size):
     """A group's rows standing out of their tiles' order, on one device or as
     two runs of them on each of two, quantize as the rows in order do on one
-    device, forward and backward, with their places in it
-    (`rows_ordered_by`); as they stand, a tile holds other rows."""
+    device, forward and backward, with their places in it (`ordinals`), one
+    program for any places; as they stand, a tile holds other rows."""
     config = ragged_dot_qt.RaggedDotQtConfig(
         lhs_qtype=jnp.int8,
         rhs_qtype=jnp.int8,
@@ -353,9 +353,11 @@ class RaggedDotQtTest(parameterized.TestCase):
     # One device's: each group's rows of both devices together.
     both = jnp.concatenate([mine[0, :8], mine[1, :8], mine[0, 8:], mine[1, 8:]])
 
-    def grads(lhs, rhs, g, sizes):
+    def grads(lhs, rhs, g, sizes, ordinals=None):
       out, pull = jax.vjp(
-          lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+          lambda l, r: ragged_dot_qt.ragged_dot_qt(
+              l, r, sizes, config, ordinals=ordinals
+          ),
           lhs,
           rhs,
       )
@@ -366,11 +368,14 @@ class RaggedDotQtTest(parameterized.TestCase):
         self.assertLessEqual(_mae(a[rows], b), 1e-6, name)
       self.assertLessEqual(_mae(expected[2], found[2]), 1e-6, "drhs")
 
-    expected = jax.jit(grads)(lhs, rhs, g, jnp.array([16, 8], jnp.int32))
-    stood = (lhs[both], rhs, g[both], jnp.array([16, 8], jnp.int32))
-    with ragged_dot_qt.rows_ordered_by(both):
-      held(expected, jax.jit(grads)(*stood), both)
-    self.assertGreater(_mae(expected[2], jax.jit(grads)(*stood)[2]), 1e-4)
+    learned = jax.jit(grads)
+    sizes = jnp.array([16, 8], jnp.int32)
+    expected = learned(lhs, rhs, g, sizes)
+    stood = (lhs[both], rhs, g[both], sizes)
+    held(expected, learned(*stood, both), both)
+    # The same program, the rows' places as they stand.
+    stand = learned(*stood, jnp.arange(24))
+    self.assertGreater(_mae(expected[2], stand[2]), 1e-4)
     if jax.device_count() < 2:
       return
 
@@ -379,10 +384,9 @@ class RaggedDotQtTest(parameterized.TestCase):
 
     def body(lhs, rhs, g, ordinals):
       with ragged_dot_qt.rows_split_over(("rows",)):
-        with ragged_dot_qt.rows_ordered_by(ordinals[0]):
-          out, dlhs, drhs = grads(
-              lhs[0], rhs, g[0], jnp.array([8, 4], jnp.int32)
-          )
+        out, dlhs, drhs = grads(
+            lhs[0], rhs, g[0], jnp.array([8, 4], jnp.int32), ordinals[0]
+        )
       return out[None], dlhs[None], drhs
 
     split = jax.jit(

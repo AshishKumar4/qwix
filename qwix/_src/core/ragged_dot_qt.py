@@ -22,7 +22,6 @@ depend on which groups share the call.
 
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import math
@@ -63,32 +62,6 @@ def rows_split_over(axes: Sequence[str]) -> Iterator[None]:
   device, a tile's size its whole group's where it is a share."""
   with _ROWS_SPLIT_OVER(tuple(axes)):
     yield
-
-
-# Whether a grouped product's rows stand out of the order its tiles take them
-# (`rows_ordered_by`), which JAX keys its traces on, and their places in it,
-# read as the product traces.
-_ROWS_ORDERED = jax.make_user_context(False)
-_ORDINALS: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar(
-    'qwix_rows_ordinals', default=None
-)
-
-
-@contextlib.contextmanager
-def rows_ordered_by(ordinals: jax.Array) -> Iterator[None]:
-  """Within the block, a grouped product's rows, each group's together, need
-  not stand in the order its tiles take a group's rows: `ordinals` [M] are the
-  rows' places in that order, any integers ordering a group's rows, every
-  device's of one order under `rows_split_over`. A tile is every tile's rows of
-  a group in that order, wherever they stand; the product of a group's tiled
-  rows then takes each row with its tile's scale before the sum. The ordinals
-  are read as the product traces, as a value it closes over is."""
-  token = _ORDINALS.set(ordinals)
-  try:
-    with _ROWS_ORDERED(True):
-      yield
-  finally:
-    _ORDINALS.reset(token)
 
 
 class _Blocks(NamedTuple):
@@ -143,7 +116,7 @@ def _places(
   """Each of `rows` rows' tile in `group_sizes`' groups: every `tile_size` rows
   of a group from its first (a float: that share of the group's rows, at least
   one), a group's rows being every device's along `over` (`rows_split_over`),
-  taken in their places by `ordinals` (`rows_ordered_by`), else as they stand,
+  taken in their places by `ordinals` (`ragged_dot_qt`'s), else as they stand,
   each device's after those of the devices before it; each row's group where
   there is no tile."""
   groups = len(group_sizes)
@@ -272,7 +245,7 @@ def _calibrate_rows(
     how: How to quantize one group's rows.
     group_sizes: The number of rows of each group.
     over: The manual axes a group's rows are split over (`rows_split_over`).
-    ordinals: The rows' places in their tiles' order (`rows_ordered_by`).
+    ordinals: The rows' places in their tiles' order (`ragged_dot_qt`'s).
 
   Returns:
     The statistics, one a row where they are taken over rows, alike for the
@@ -476,7 +449,7 @@ def _rows_product(
     precision: The precision of the product.
     preferred_element_type: The dtype the product returns in.
     ordinals: The rows' places in their tiles' order, where they stand out of
-      it (`rows_ordered_by`).
+      it (`ragged_dot_qt`'s).
 
   Returns:
     The product, each group's matrix.
@@ -762,6 +735,7 @@ def ragged_dot_qt(
     config: RaggedDotQtConfig,
     precision: jax.lax.PrecisionLike = None,
     preferred_element_type: jax.typing.DTypeLike | None = None,
+    ordinals: jax.Array | None = None,
 ) -> jax.Array:
   """Quantized ragged_dot with backpropagation support.
 
@@ -772,13 +746,18 @@ def ragged_dot_qt(
     config: How `dot_general_qt` would quantize one group's rows and matrix.
     precision: The precision of the products.
     preferred_element_type: The dtype the products accumulate and return in.
+    ordinals: Where a group's rows stand out of the order its tiles take them,
+      each row's place in it, [M]: any integers ordering a group's rows, every
+      device's of one order under `rows_split_over`. A tile is then every
+      tile's rows of a group in that order, wherever they stand, and the
+      product of tiled rows takes each row with its tile's scale before the
+      sum. None: the rows stand in it, each device's after those before it.
 
   Returns:
     Each row times its group's matrix, [M, N].
   """
-  # Read as the product is traced: its backward, traced later, reads them so.
+  # Read as the product is traced: its backward, traced later, reads it so.
   over = _ROWS_SPLIT_OVER.value
-  ordinals = _ORDINALS.get() if _ROWS_ORDERED.value else None
   # Under a shard_map that checks how values vary over its manual axes, an
   # operand the same on every device the others vary over enters the product
   # varying over them too, as `jax.lax.ragged_dot`'s own do: its gradient, each
