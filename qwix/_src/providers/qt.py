@@ -15,11 +15,10 @@
 
 import dataclasses
 import functools
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 import jax
 from jax import numpy as jnp
-from numpy.lib import array_utils
 from qwix._src import averaging
 from qwix._src import qconfig
 from qwix._src.core import conv_general_qt
@@ -62,6 +61,20 @@ class QtRule(qconfig.QuantizationRule):
   # highly experimental and subjects to changes with no backward compatibility
   # guarantees.
   additional_qt_config: Mapping[str, Any] | None = None
+
+
+def _checked_axes(axes: Collection[int], ndim: int) -> tuple[int, ...]:
+  """`axes` of a rank-`ndim` array counted from its first, checked as a
+  reduction over them checks them: each in range, none twice."""
+  checked = tuple(axis + ndim if axis < 0 else axis for axis in axes)
+  if any(not 0 <= axis < ndim for axis in checked) or len(set(checked)) < len(
+      checked
+  ):
+    raise ValueError(
+        f'act_batch_axes {tuple(axes)} are not distinct axes of a rank-{ndim}'
+        ' operand.'
+    )
+  return checked
 
 
 class QtProvider(qconfig.QuantizationProvider):
@@ -361,10 +374,7 @@ class QtProvider(qconfig.QuantizationProvider):
             rule.act_batch_axes,
         )
         if grouped:
-          # Checked as a reduction checks them: in range, none twice.
-          rows = array_utils.normalize_axis_tuple(
-              tuple(rule.act_batch_axes), lhs.ndim
-          )
+          rows = _checked_axes(rule.act_batch_axes, lhs.ndim)
           if 0 in rows:
             # Each group's rows averaged by the product, the rule's other batch
             # axes here.
