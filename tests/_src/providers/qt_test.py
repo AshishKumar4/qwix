@@ -484,10 +484,9 @@ class QtTest(absltest.TestCase):
             True,
         ),
     ):
+      held = qt.QtProvider([])._init_rule(dataclasses.replace(rule, **fields))
       self.assertEqual(
-          qt.grouped_reads(dataclasses.replace(rule, **fields), jnp.float32),
-          (places, groups),
-          fields,
+          qt.grouped_reads(held, jnp.float32), (places, groups), fields
       )
 
   def test_a_quantized_models_jnp_matmul_runs(self):

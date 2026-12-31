@@ -473,14 +473,11 @@ def grouped_reads(
   beside their values (`ragged_dot_qt.reads`), from the config the provider
   makes the product: a caller gives the rows' places (`QtProvider.ragged_dot`'s
   `row_ordinals`) only to a product that reads them, and every row of a group
-  to one product that takes a statistic over them. The rule is read as a
-  provider of it reads it (its defaults set), and the config made without the
+  to one product that takes a statistic over them. `rule` is as a provider
+  holds it (`QtProvider._init_rule`'s), and the config is made without the
   backward's random rounding, which draws a key and decides neither."""
-  provider = QtProvider([])
-  config = provider._create_dot_general_qt_config(
-      dataclasses.replace(
-          provider._init_rule(rule), bwd_stochastic_rounding=None
-      ),
+  config = QtProvider([])._create_dot_general_qt_config(
+      dataclasses.replace(rule, bwd_stochastic_rounding=None),
       '',
       jax.ShapeDtypeStruct((1, 1), dtype),  # pyrefly: ignore[bad-argument-type]
       None,  # pyrefly: ignore[bad-argument-type]
