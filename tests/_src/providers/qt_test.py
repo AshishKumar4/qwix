@@ -351,6 +351,60 @@ class QtTest(absltest.TestCase):
     with self.assertRaises(NotImplementedError):
       model.apply({}, x, y, sizes, group_offset=jnp.zeros((1,), jnp.int32))
 
+  def test_ragged_dot_static_scales_are_each_groups_own(self):
+    class Grouped(nn.Module):
+
+      @nn.compact
+      def __call__(self, x, sizes):
+        w = self.param("w", nn.initializers.normal(1.0), (3, 16, 8))
+        return jax.lax.ragged_dot(x, w, sizes)
+
+    class Alone(nn.Module):
+
+      @nn.compact
+      def __call__(self, x):
+        w = self.param("w", nn.initializers.normal(1.0), (16, 8))
+        return jax.lax.dot_general(x, w, (((1,), (0,)), ((), ())))
+
+    rule = qt.QtRule(
+        weight_qtype=jnp.int8, act_qtype=jnp.int8, act_static_scale=True
+    )
+
+    def served(module, params, *args):
+      """`module`'s result once two calls on `args` collected its statistics,
+      and the statistics."""
+      model = qwix_model.quantize_model(module, qt.QtProvider([rule]))
+      stats = model.init(jax.random.key(1), *args)["quant_stats"]
+      for _ in range(2):
+        _, held = model.apply(
+            {"params": params, "quant_stats": stats},
+            *args,
+            mutable="quant_stats",
+        )
+        stats = held["quant_stats"]
+      return model.apply({"params": params, "quant_stats": stats}, *args), stats
+
+    # Groups of 16 rows, none and 16, and 8 rows past them.
+    sizes = jnp.array([16, 0, 16], jnp.int32)
+    x = jax.random.normal(jax.random.key(0), (40, 16))
+    params = Grouped().init(jax.random.key(1), x, sizes)["params"]
+    out, stats = served(Grouped(), params, x, sizes)
+    self.assertEqual(stats["ragged_dot0_lhs"]["sum_of_absmax"].shape, (3, 1))
+    # Another group's rows, and those past the groups, a thousand times larger.
+    beside, _ = served(Grouped(), params, x.at[16:].multiply(1e3), sizes)
+    self.assertTrue(jnp.array_equal(out[:16], beside[:16]))
+    # The first group's static scale is a dot_general's over its rows alone.
+    alone, _ = served(Alone(), {"w": params["w"][0]}, x[:16])
+    self.assertLessEqual(
+        float(jnp.max(jnp.abs(out[:16] - alone))),
+        1e-3 * float(jnp.max(jnp.abs(alone))),
+    )
+    with self.assertRaises(ValueError):
+      qwix_model.quantize_model(
+          Grouped(),
+          qt.QtProvider([dataclasses.replace(rule, act_batch_axes=(1,))]),
+      ).init(jax.random.key(1), x, sizes)
+
   def test_a_quantized_models_jnp_matmul_runs(self):
     # jnp.matmul passes dot_general its own options, which the intercepted
     # provider takes, quantizing as it would a plain dot_general.

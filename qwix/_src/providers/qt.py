@@ -235,9 +235,8 @@ class QtProvider(qconfig.QuantizationProvider):
           'Quantized ragged_dot does not support group_offset.'
       )
     qconfig.check_unsupported_options('Quantized ragged_dot', kwargs)
-    # The groups' matrices are the weight, however they were formed.
     config = self._create_dot_general_qt_config(
-        rule, op_id, lhs, rhs, rhs_is_weight=True  # pyrefly: ignore[bad-argument-type]
+        rule, op_id, lhs, rhs, grouped=True  # pyrefly: ignore[bad-argument-type]
     )
     out = ragged_dot_qt.ragged_dot_qt(
         lhs, rhs, group_sizes, config, precision, preferred_element_type
@@ -322,18 +321,39 @@ class QtProvider(qconfig.QuantizationProvider):
       lhs: jax.Array,
       rhs: jax.Array,
       *,
-      rhs_is_weight: bool | None = None,
+      grouped: bool = False,
   ) -> dot_general_qt.DotGeneralQtConfig:
-    """Creates a DotGeneralQtConfig for dot_general, einsum and ragged_dot."""
+    """Creates a DotGeneralQtConfig for dot_general, einsum and ragged_dot.
+
+    Args:
+      rule: The rule over the op.
+      op_id: The op's name among the module's.
+      lhs: The op's lhs.
+      rhs: The op's rhs.
+      grouped: Whether the op is a grouped product (`ragged_dot_qt`): its
+        groups' matrices the weight, however they were formed, and its rows the
+        lhs's batch, whose static statistics are each group's own, its rows
+        averaged within the group there and the rule's other batch axes here.
+
+    Returns:
+      The config.
+    """
     assert isinstance(rule, QtRule), '_init_rule should have been called.'
 
     # LHS configs based on whether it's a weight or an activation.
     lhs_qtype = None
     lhs_calibration_method = None
-    lhs_is_weight = (
-        rhs_is_weight is None and flax_util.find_param(lhs) is not None
-    )
+    lhs_is_weight = not grouped and flax_util.find_param(lhs) is not None
     lhs_collect_quant_stat = None
+    lhs_batch_axes = rule.act_batch_axes
+    if grouped and rule.act_static_scale:
+      if 0 not in rule.act_batch_axes:
+        raise ValueError(
+            'A grouped product (ragged_dot) takes its static scales over its'
+            ' rows, each group its own: its act_batch_axes hold axis 0, not'
+            f' {rule.act_batch_axes}.'
+        )
+      lhs_batch_axes = tuple(axis for axis in rule.act_batch_axes if axis)
 
     if lhs_is_weight:
       if rule.weight_qtype is not None:
@@ -344,14 +364,13 @@ class QtProvider(qconfig.QuantizationProvider):
       lhs_calibration_method = rule.act_calibration_method
       if rule.act_static_scale:
         lhs_collect_quant_stat = functools.partial(
-            self._update_and_get_quant_stat, f'{op_id}_lhs', rule.act_batch_axes
+            self._update_and_get_quant_stat, f'{op_id}_lhs', lhs_batch_axes
         )
 
     # RHS configs based on whether it's a weight or an activation.
     rhs_qtype = None
     rhs_calibration_method = None
-    if rhs_is_weight is None:
-      rhs_is_weight = flax_util.find_param(rhs) is not None
+    rhs_is_weight = grouped or flax_util.find_param(rhs) is not None
     rhs_collect_quant_stat = None
 
     if rhs_is_weight:

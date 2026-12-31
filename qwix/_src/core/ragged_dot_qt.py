@@ -20,7 +20,10 @@ statistic a scale is taken from is the group's, so a group's result does not
 depend on which groups share the call.
 """
 
+from collections.abc import Callable
 import functools
+import math
+from typing import NamedTuple
 
 import jax
 from jax import numpy as jnp
@@ -41,37 +44,80 @@ _DRHS_DIMENSION_NUMBERS = jax.lax.RaggedDotDimensionNumbers(
 )
 
 
-def _row_groups(group_sizes: jax.Array, rows: int) -> jax.Array:
-  """The group of each of `rows` rows, `len(group_sizes)` past the last one."""
-  return jnp.searchsorted(
-      jnp.cumsum(group_sizes), jnp.arange(rows), side='right'
+class _Blocks(NamedTuple):
+  """A grouped product's blocks of rows, in row order: its groups, or each
+  group's tiles.
+
+  Attributes:
+    ids: The block of each row, `count` for a row past the groups.
+    count: How many blocks there may be, a bound known as the product traces.
+    sizes: The rows of each block, none past the last block.
+    first: The first row of each block.
+    groups: The group of each block, None where each block is its group.
+  """
+
+  ids: jax.Array
+  count: int
+  sizes: jax.Array
+  first: jax.Array
+  groups: jax.Array | None
+
+
+def _blocks(
+    group_sizes: jax.Array, rows: int, tile_size: int | float | None
+) -> _Blocks:
+  """The blocks of `rows` rows in `group_sizes`' groups: each group, or each
+  `tile_size` rows of one from its first (a float: that share of the group's
+  rows, at least one)."""
+  groups = len(group_sizes)
+  ends = jnp.cumsum(group_sizes)
+  starts = ends - group_sizes
+  index = jnp.arange(rows)
+  of = jnp.searchsorted(ends, index, side='right')
+  last = max(rows - 1, 0)
+  if tile_size is None:
+    return _Blocks(of, groups, group_sizes, jnp.minimum(starts, last), None)
+  if isinstance(tile_size, float):
+    tile = jnp.maximum(
+        jnp.round(group_sizes * tile_size).astype(group_sizes.dtype), 1
+    )
+    # A tile of one row holds a share under 1.5 rows, and a wider one, the
+    # share rounded, two thirds of it at least: no group has more tiles than
+    # 1.5 over the share, one more for the share's float rounding.
+    most = groups * (math.ceil(1.5 / tile_size) + 1)
+  else:
+    tile = jnp.full_like(group_sizes, tile_size)
+    # A group's last tile is all that may hold fewer rows than a tile.
+    most = groups + rows // tile_size
+  count = max(min(most, rows), 1)
+  tiles = (group_sizes + tile - 1) // tile
+  tile_ends = jnp.cumsum(tiles)
+  tile_starts = tile_ends - tiles
+  block = jnp.arange(count)
+  group = jnp.searchsorted(tile_ends, block, side='right')
+  held = jnp.minimum(group, groups - 1)
+  within = (block - tile_starts[held]) * tile[held]
+  row = jnp.minimum(of, groups - 1)
+  return _Blocks(
+      ids=jnp.where(
+          of < groups,
+          tile_starts[row] + (index - starts[row]) // tile[row],
+          count,
+      ),
+      count=count,
+      sizes=jnp.where(
+          group < groups,
+          jnp.clip(group_sizes[held] - within, 0, tile[held]),
+          0,
+      ),
+      first=jnp.minimum(starts[held] + within, last),
+      groups=group,
   )
 
 
-def _row_blocks(
-    group_sizes: jax.Array, rows: int, tile_size: int | float | None
-) -> jax.Array:
-  """The first row of each row's block: its group, or its tile of the group.
-
-  Args:
-    group_sizes: The number of rows of each group.
-    rows: The number of rows, those past the groups included.
-    tile_size: The rows of a tile, or, a float, one over a group's tiles.
-
-  Returns:
-    An index in [0, rows) for each row, the same for the rows of one block.
-  """
-  index = jnp.arange(rows)
-  ends = jnp.cumsum(group_sizes)
-  starts = jnp.concatenate([jnp.zeros_like(ends[:1]), ends])
-  groups = _row_groups(group_sizes, rows)
-  within = index - starts[groups]
-  if tile_size is None:
-    return index - within
-  if isinstance(tile_size, float):
-    sizes = jnp.append(group_sizes, 0)[groups]
-    tile_size = jnp.maximum(jnp.round(sizes * tile_size).astype(sizes.dtype), 1)
-  return index - within % tile_size
+def _fixed(how: qarray.HowToQuantize) -> bool:
+  """Whether `how` calibrates to a constant range, no statistic of the rows."""
+  return how.calibration_method.lower().split(',')[0] == 'fixed'
 
 
 def _calibrate_rows(
@@ -97,14 +143,16 @@ def _calibrate_rows(
       calibration_method=how.calibration_method,
   )
   calibration = qarray.calibrate(rows, each)
-  method = how.calibration_method.lower().split(',')[0]
-  if method == 'fixed':  # A constant range, no statistic of the rows.
+  if _fixed(how):  # A constant range, no statistic of the rows.
     return calibration
-  count = len(rows)
-  blocks = _row_blocks(group_sizes, count, how.tiled_axes.get(0))
+  method = how.calibration_method.lower().split(',')[0]
+  blocks = _blocks(group_sizes, len(rows), how.tiled_axes.get(0))
 
   def gathered(reduce, statistic):
-    return reduce(statistic, blocks, num_segments=count)[blocks]
+    # A last segment for the rows past the groups.
+    return reduce(statistic, blocks.ids, num_segments=blocks.count + 1)[
+        blocks.ids
+    ]
 
   if method == 'rms':
     total = gathered(jax.ops.segment_sum, jnp.square(calibration['absmax']))
@@ -116,6 +164,59 @@ def _calibrate_rows(
           statistic,
       )
       for name, statistic in calibration.items()
+  }
+
+
+def _collected(
+    calibration: dict[str, jax.Array],
+    group_sizes: jax.Array,
+    collect: Callable[[dict[str, jax.Array]], dict[str, jax.Array]],
+) -> dict[str, jax.Array]:
+  """`collect`'s running statistics (a rule's static scale), each group's own.
+
+  A call's statistic of a group is the mean of its rows' (`calibration`, one a
+  row), as `collect` takes a dot_general's over that group's rows alone, and is
+  averaged over the calls the group had rows in: `collect` is handed each
+  group's beside whether it had rows (`present`), the two averaged alike, so
+  their quotient counts the calls of the group alone. A group that had rows in
+  none reads this call's. The statistics are gathered back to the groups' rows;
+  a row past them keeps its own.
+
+  Args:
+    calibration: The statistics of each row.
+    group_sizes: The number of rows of each group.
+    collect: What averages a statistic over calls, its axis 0 the groups'.
+
+  Returns:
+    The statistics of each row, its group's.
+  """
+  rows = len(next(iter(calibration.values())))
+  groups = len(group_sizes)
+  blocks = _blocks(group_sizes, rows, None)
+  present = (group_sizes > 0).astype(jnp.float32)[:, None]
+  held = jnp.maximum(group_sizes, 1).astype(jnp.float32)[:, None]
+  stated = {
+      name: jax.ops.segment_sum(
+          value.astype(jnp.float32), blocks.ids, num_segments=groups
+      )
+      / held
+      * present
+      for name, value in calibration.items()
+  }
+  averaged = dict(collect({**stated, 'present': present}))
+  seen = averaged.pop('present')
+  ever = seen > 0
+  each = {
+      name: jnp.where(ever, value / jnp.where(ever, seen, 1), stated[name])
+      for name, value in averaged.items()
+  }
+  group = jnp.minimum(blocks.ids, groups - 1)
+  own = (blocks.ids < groups)[:, None]
+  return {
+      name: jnp.where(own, value[group], calibration[name]).astype(
+          calibration[name].dtype
+      )
+      for name, value in each.items()
   }
 
 
@@ -149,6 +250,101 @@ def _how(
       tiled_axes={contracting_axis: tile_size} if tile_size else {},
       calibration_method=calibration_method,
   )
+
+
+def _codes(
+    array: qarray.MaybeQArray,
+) -> tuple[jax.Array, jax.Array | None] | None:
+  """`array`'s codes and their scale, None for codes whose scale moved to the
+  other operand, where a product reads the codes as they are; None for values,
+  and for codes to dequantize first: those under a zero point, and a qtype a
+  product cannot scale on its output, such as nf4."""
+  if isinstance(array, qarray.QArray):
+    if array.zero_point is not None or not numerics.can_dequant_on_output(
+        array.qtype
+    ):
+      return None
+    return array.qvalue, array.scale
+  return None if numerics.should_quantize(array.dtype) else (array, None)
+
+
+def _rows_product(
+    y: qarray.MaybeQArray,
+    g: qarray.MaybeQArray,
+    group_sizes: jax.Array,
+    blocks: _Blocks,
+    precision: jax.lax.PrecisionLike,
+    preferred_element_type: jax.typing.DTypeLike | None,
+) -> jax.Array:
+  """Each group's rows of `y` [M, K] times its rows of `g` [M, N]: [G, K, N].
+
+  Both scales run along the contracted rows, alike over the rows of a block.
+  Where both operands are codes of one kind, integers or floats, each block's
+  codes are contracted as they are and its sum takes the block's scales, the
+  blocks of a group then summed, as `dot_general` contracts a tiled axis.
+  Otherwise each value takes its scale before the sum, which XLA fuses into the
+  product.
+
+  Args:
+    y: The residual of the forward's rows.
+    g: The cotangent of the forward's result.
+    group_sizes: The number of rows of each group.
+    blocks: The blocks of rows each holding one scale of each operand.
+    precision: The precision of the product.
+    preferred_element_type: The dtype the product returns in.
+
+  Returns:
+    The product, each group's matrix.
+  """
+  y_coded, g_coded = _codes(y), _codes(g)
+  if (
+      y_coded is None
+      or g_coded is None
+      or jnp.issubdtype(y_coded[0].dtype, jnp.integer)
+      != jnp.issubdtype(g_coded[0].dtype, jnp.integer)
+  ):
+    g = _dequantized(g)
+    return ragged_dot.ragged_dot_general(
+        _dequantized(y).astype(g.dtype),
+        g,
+        group_sizes,
+        dimension_numbers=_DRHS_DIMENSION_NUMBERS,
+        precision=precision,
+        preferred_element_type=preferred_element_type,
+    )
+  (y_codes, y_scale), (g_codes, g_scale) = y_coded, g_coded
+  accumulator, result = qarray.get_accumulator_and_result_type(
+      *(
+          codes if scale is None else qarray.QArray(codes, scale)
+          for codes, scale in (y_coded, g_coded)
+      ),
+      preferred_element_type=preferred_element_type,
+  )
+  out = jax.lax.ragged_dot_general(
+      y_codes,
+      g_codes,
+      blocks.sizes,
+      _DRHS_DIMENSION_NUMBERS,
+      precision=precision,
+      preferred_element_type=accumulator,
+  )
+  # The scales multiply in at least float32, as `ragged_dot_general`'s do.
+  wide = jnp.promote_types(result, jnp.float32)
+
+  def each(scale: jax.Array) -> jax.Array:
+    # A scale of every row alike (a fixed range's) is every block's.
+    return (scale if len(scale) == 1 else scale[blocks.first]).astype(wide)
+
+  out = out.astype(wide)
+  if y_scale is not None:
+    out = out * each(y_scale)[:, :, None]
+  if g_scale is not None:
+    out = out * each(g_scale)[:, None, :]
+  if blocks.groups is not None:
+    out = jax.ops.segment_sum(
+        out, blocks.groups, num_segments=len(group_sizes)
+    )
+  return out.astype(result)
 
 
 # See dot_general_qt_fwd for why interceptions are disabled by hand.
@@ -210,7 +406,9 @@ def ragged_dot_qt_bwd(
       # The matrix's scale moves to g, as in dot_general_qt_bwd: each row takes
       # its group's.
       assert y.zero_point is None and y.qtype == y.qvalue.dtype
-      groups = jnp.minimum(_row_groups(group_sizes, len(g)), len(rhs_in) - 1)
+      groups = jnp.minimum(
+          _blocks(group_sizes, len(g), None).ids, len(rhs_in) - 1
+      )
       g_for_dlhs = g * y.scale[groups if len(y.scale) > 1 else 0 * groups, 0]
       y = y.qvalue
     how = _how(
@@ -285,16 +483,13 @@ def ragged_dot_qt_bwd(
     y = _quantize(
         y, _calibrate_rows(y, how, group_sizes), config.drhs_residual_qtype
     )
-  # Both scales run along the contracted rows, so each value takes its own
-  # before the sum, which XLA fuses into the product.
-  g_for_drhs = _dequantized(g_for_drhs)
-  drhs = ragged_dot.ragged_dot_general(
-      _dequantized(y).astype(g_for_drhs.dtype),
+  drhs = _rows_product(
+      y,
       g_for_drhs,
       group_sizes,
-      dimension_numbers=_DRHS_DIMENSION_NUMBERS,
-      precision=precision,
-      preferred_element_type=preferred_element_type,
+      _blocks(group_sizes, len(g), config.drhs_tile_size),
+      precision,
+      preferred_element_type,
   ).astype(rhs_in.dtype)
 
   if not config.disable_gradient_clipping:
@@ -370,7 +565,13 @@ def ragged_dot_qt(
     )
     lhs_calibration = _calibrate_rows(lhs, how, group_sizes)
     if config.lhs_collect_quant_stat:
-      lhs_calibration = config.lhs_collect_quant_stat(lhs_calibration)
+      lhs_calibration = (
+          config.lhs_collect_quant_stat(lhs_calibration)
+          if _fixed(how)
+          else _collected(
+              lhs_calibration, group_sizes, config.lhs_collect_quant_stat
+          )
+      )
   if config.sparsity_rule is not None:
     rhs = qarray.sparsify(rhs, config.sparsity_rule)
   if config.rhs_qtype and numerics.should_quantize(rhs.dtype):

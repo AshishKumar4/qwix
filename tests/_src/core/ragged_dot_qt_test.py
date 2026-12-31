@@ -38,6 +38,20 @@ def _fake_quant(array: jax.Array, how: qarray.HowToQuantize) -> jax.Array:
   return array + jax.lax.stop_gradient(dq_arr - array)
 
 
+def _products(jaxpr) -> list:
+  """Every ragged_dot_general of `jaxpr`, of the jaxprs it calls among them."""
+  found = []
+  for eqn in jaxpr.eqns:
+    if eqn.primitive.name == "ragged_dot_general":
+      found.append(eqn)
+    for param in eqn.params.values():
+      for each in param if isinstance(param, (tuple, list)) else (param,):
+        inner = getattr(each, "jaxpr", each)
+        if hasattr(inner, "eqns"):
+          found += _products(inner)
+  return found
+
+
 def ragged_dot_fq(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -301,6 +315,42 @@ class RaggedDotQtTest(parameterized.TestCase):
     self.assertLessEqual(_mae(first[0], both[0][:16]), 1e-6)
     self.assertLessEqual(_mae(first[1], both[1][:16]), 1e-6)
     self.assertLessEqual(_mae(first[2], both[2][:1]), 1e-6)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="groups"),
+      dict(testcase_name="tiles", drhs_tile_size=16),
+      dict(testcase_name="tile_count", drhs_tile_size=0.25),
+  )
+  def test_verify_jaxpr(self, **options):
+    """Int8 training contracts int8 codes in every product, the weight's
+    gradient's among them, its blocks' scales taken after the sum."""
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        lhs_qtype=jnp.int8,
+        rhs_qtype=jnp.int8,
+        dlhs_grad_qtype=jnp.int8,
+        drhs_grad_qtype=jnp.int8,
+        **options,
+    )
+
+    def loss(lhs, rhs, sizes):
+      return jnp.sum(ragged_dot_qt.ragged_dot_qt(lhs, rhs, sizes, config))
+
+    jaxpr = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(
+        jax.ShapeDtypeStruct((256, 64), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8, 64, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8,), jnp.int32),
+    )
+    products = _products(jaxpr.jaxpr)
+    self.assertGreaterEqual(len(products), 3)
+    for eqn in products:
+      self.assertEqual(
+          [var.aval.dtype for var in (*eqn.invars[:2], *eqn.outvars)],
+          [jnp.int8, jnp.int8, jnp.int32],
+      )
+    # The weight's gradient: a matrix of each group, or of each tile of one.
+    self.assertTrue(
+        any(eqn.outvars[0].aval.shape[1:] == (64, 128) for eqn in products)
+    )
 
   def test_traced_group_sizes(self):
     lhs = jax.random.normal(jax.random.key(0), (256, 64), jnp.float32)
