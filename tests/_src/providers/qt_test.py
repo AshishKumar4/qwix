@@ -295,8 +295,11 @@ class QtTest(absltest.TestCase):
     # and a placement where JAX's takes one.
     arms = [{}]
     if "out_sharding" in inspect.signature(jax.lax.ragged_dot).parameters:
+      one = jax.sharding.Mesh(jax.devices()[:1], ("one",))
       arms.append({
-          "out_sharding": jax.sharding.SingleDeviceSharding(jax.devices()[0])
+          "out_sharding": jax.sharding.NamedSharding(
+              one, jax.sharding.PartitionSpec()
+          )
       })
     for options in arms:
       self.assertTrue(

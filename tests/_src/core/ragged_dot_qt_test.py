@@ -342,9 +342,11 @@ class RaggedDotQtTest(parameterized.TestCase):
         drhs_grad_qtype=jnp.int8,
         **options,
     )
-    # Each device's share: 8 rows of each group, the second's 1000 larger.
+    # Each device's share: 8 rows of each group, the first's 1000 larger and
+    # the second's cotangent 1000 larger, both shares' sums alike in the
+    # matrix's gradient: a scale over one share alone rounds the other's away.
     key = jax.random.split(jax.random.key(0), 3)
-    lhs = jax.random.normal(key[0], (2, 16, 32)).at[1].multiply(1e3)
+    lhs = jax.random.normal(key[0], (2, 16, 32)).at[0].multiply(1e3)
     rhs = jax.random.normal(key[1], (2, 32, 8))
     g = jax.random.normal(key[2], (2, 16, 8)).at[1].multiply(1e3)
     sizes = jnp.array([8, 8], jnp.int32)
