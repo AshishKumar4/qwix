@@ -357,8 +357,10 @@ class RaggedDotQtTest(parameterized.TestCase):
           lhs[0],
           rhs,
       )
+      # The matrix's gradient, it the same on every device, summed over
+      # them, as `jax.lax.ragged_dot`'s is.
       dlhs, drhs = pull(g[0])
-      return out[None], dlhs[None], jax.lax.psum(drhs, "rows")
+      return out[None], dlhs[None], drhs
 
     def mapped(body):
       return jax.jit(
@@ -413,7 +415,7 @@ class RaggedDotQtTest(parameterized.TestCase):
             rhs,
         )
       dlhs, drhs = pull(g[0])
-      return out[None], dlhs[None], jax.lax.psum(drhs, "rows")
+      return out[None], dlhs[None], drhs
 
     held(expected, mapped(past)(lhs, rhs, g))
 

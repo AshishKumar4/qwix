@@ -634,6 +634,18 @@ def ragged_dot_qt_fwd_bwd(
 ragged_dot_qt_fwd_bwd.defvjp(ragged_dot_qt_fwd, ragged_dot_qt_bwd)
 
 
+def _varying(x: jax.Array) -> frozenset[str]:
+  """The manual axes `x` varies over: none outside a shard_map, or under one
+  that does not check them."""
+  return jax.typeof(x).manual_axis_type.varying
+
+
+def _varied(x: jax.Array, axes: frozenset[str]) -> jax.Array:
+  """`x` varying over `axes` (`jax.lax.pcast`), those it does not already."""
+  missing = tuple(sorted(axes - _varying(x)))
+  return jax.lax.pcast(x, missing, to='varying') if missing else x
+
+
 def ragged_dot_qt(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -657,6 +669,12 @@ def ragged_dot_qt(
   """
   # Read as the product is traced: its backward, traced later, reads it so.
   over = _ROWS_SPLIT_OVER.value
+  # Under a shard_map that checks how values vary over its manual axes, an
+  # operand the same on every device the others vary over enters the product
+  # varying over them too, as `jax.lax.ragged_dot`'s own do: its gradient, each
+  # device's partial one, is summed over them by that cast's transpose.
+  varying = _varying(lhs) | _varying(rhs) | _varying(group_sizes)
+  lhs, rhs = (_varied(operand, varying) for operand in (lhs, rhs))
   lhs_calibration = rhs_calibration = None
   if config.lhs_qtype and numerics.should_quantize(lhs.dtype):
     how = _how(
