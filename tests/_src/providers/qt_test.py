@@ -399,11 +399,20 @@ class QtTest(absltest.TestCase):
         float(jnp.max(jnp.abs(out[:16] - alone))),
         1e-3 * float(jnp.max(jnp.abs(alone))),
     )
-    with self.assertRaises(ValueError):
-      qwix_model.quantize_model(
-          Grouped(),
-          qt.QtProvider([dataclasses.replace(rule, act_batch_axes=(1,))]),
-      ).init(jax.random.key(1), x, sizes)
+    # The rows named from the end are the rows.
+    rule = dataclasses.replace(rule, act_batch_axes=(-2,))
+    from_end, _ = served(Grouped(), params, x, sizes)
+    self.assertTrue(jnp.array_equal(from_end, out))
+    # Over no rows each row keeps its own: after two calls alike, its scale is
+    # the one it reads without a static scale.
+    rule = dataclasses.replace(rule, act_batch_axes=(1,))
+    per_row, stats = served(Grouped(), params, x, sizes)
+    self.assertEqual(stats["ragged_dot0_lhs"]["sum_of_absmax"].shape, (40, 1))
+    rule = dataclasses.replace(rule, act_static_scale=False)
+    dynamic = qwix_model.quantize_model(Grouped(), qt.QtProvider([rule]))
+    self.assertTrue(
+        jnp.array_equal(per_row, dynamic.apply({"params": params}, x, sizes))
+    )
 
   def test_a_quantized_models_jnp_matmul_runs(self):
     # jnp.matmul passes dot_general its own options, which the intercepted

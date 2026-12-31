@@ -21,6 +21,7 @@ depend on which groups share the call.
 """
 
 from collections.abc import Callable
+import dataclasses
 import functools
 import math
 from typing import NamedTuple
@@ -167,6 +168,20 @@ def _calibrate_rows(
   }
 
 
+@dataclasses.dataclass(frozen=True)
+class Grouped:
+  """A collector of static statistics a rule averages over a grouped product's
+  rows (`act_static_scale`, its batch axes holding the rows'), each group's own
+  (`_collected`): `collect` averages a statistic of each group over calls, its
+  axis 0 the groups'. Any other collector takes the rows' statistics as a
+  dot_general's takes its operand's."""
+
+  collect: Callable[[dict[str, jax.Array]], dict[str, jax.Array]]
+
+  def __call__(self, calibration: dict[str, jax.Array]) -> dict[str, jax.Array]:
+    return self.collect(calibration)
+
+
 def _collected(
     calibration: dict[str, jax.Array],
     group_sizes: jax.Array,
@@ -185,7 +200,7 @@ def _collected(
   Args:
     calibration: The statistics of each row.
     group_sizes: The number of rows of each group.
-    collect: What averages a statistic over calls, its axis 0 the groups'.
+    collect: What averages a statistic of each group over calls (`Grouped`).
 
   Returns:
     The statistics of each row, its group's.
@@ -564,14 +579,11 @@ def ragged_dot_qt(
         config.lhs_calibration_method,
     )
     lhs_calibration = _calibrate_rows(lhs, how, group_sizes)
-    if config.lhs_collect_quant_stat:
-      lhs_calibration = (
-          config.lhs_collect_quant_stat(lhs_calibration)
-          if _fixed(how)
-          else _collected(
-              lhs_calibration, group_sizes, config.lhs_collect_quant_stat
-          )
-      )
+    collect = config.lhs_collect_quant_stat
+    if isinstance(collect, Grouped) and not _fixed(how):
+      lhs_calibration = _collected(lhs_calibration, group_sizes, collect)
+    elif collect:
+      lhs_calibration = collect(lhs_calibration)
   if config.sparsity_rule is not None:
     rhs = qarray.sparsify(rhs, config.sparsity_rule)
   if config.rhs_qtype and numerics.should_quantize(rhs.dtype):

@@ -331,9 +331,9 @@ class QtProvider(qconfig.QuantizationProvider):
       lhs: The op's lhs.
       rhs: The op's rhs.
       grouped: Whether the op is a grouped product (`ragged_dot_qt`): its
-        groups' matrices the weight, however they were formed, and its rows the
-        lhs's batch, whose static statistics are each group's own, its rows
-        averaged within the group there and the rule's other batch axes here.
+        groups' matrices the weight, however they were formed. Static
+        statistics its rule averages over the rows are each group's own
+        (`ragged_dot_qt.Grouped`).
 
     Returns:
       The config.
@@ -345,15 +345,6 @@ class QtProvider(qconfig.QuantizationProvider):
     lhs_calibration_method = None
     lhs_is_weight = not grouped and flax_util.find_param(lhs) is not None
     lhs_collect_quant_stat = None
-    lhs_batch_axes = rule.act_batch_axes
-    if grouped and rule.act_static_scale:
-      if 0 not in rule.act_batch_axes:
-        raise ValueError(
-            'A grouped product (ragged_dot) takes its static scales over its'
-            ' rows, each group its own: its act_batch_axes hold axis 0, not'
-            f' {rule.act_batch_axes}.'
-        )
-      lhs_batch_axes = tuple(axis for axis in rule.act_batch_axes if axis)
 
     if lhs_is_weight:
       if rule.weight_qtype is not None:
@@ -364,8 +355,21 @@ class QtProvider(qconfig.QuantizationProvider):
       lhs_calibration_method = rule.act_calibration_method
       if rule.act_static_scale:
         lhs_collect_quant_stat = functools.partial(
-            self._update_and_get_quant_stat, f'{op_id}_lhs', lhs_batch_axes
+            self._update_and_get_quant_stat,
+            f'{op_id}_lhs',
+            rule.act_batch_axes,
         )
+        rows = {axis % lhs.ndim for axis in rule.act_batch_axes}
+        if grouped and 0 in rows:
+          # Each group's rows averaged by the product, the rule's other batch
+          # axes here.
+          lhs_collect_quant_stat = ragged_dot_qt.Grouped(
+              functools.partial(
+                  self._update_and_get_quant_stat,
+                  f'{op_id}_lhs',
+                  tuple(sorted(rows - {0})),
+              )
+          )
 
     # RHS configs based on whether it's a weight or an activation.
     rhs_qtype = None
