@@ -420,6 +420,28 @@ def _codes(
   return None if numerics.should_quantize(array.dtype) else (array, None)
 
 
+def tiles_rows(config: RaggedDotQtConfig, dtype: jax.typing.DTypeLike) -> bool:
+  """Whether a grouped product of rows of `dtype` under `config` takes its
+  weight gradient's scales over tiles of a group's rows, as its backward does:
+  a tile, with the cotangent quantized, or the forward's rows quantized again
+  where they reach it as values (`dot_general_qt.get_residual_for_backward`:
+  unquantized, or quantized apart from the backward's axes). Only such a
+  product reads its rows' places (`ragged_dot_qt`'s `ordinals`)."""
+  if _tile(config.drhs_tile_size) is None:
+    return False
+  if config.drhs_grad_qtype:
+    return True
+  if not (config.drhs_residual_qtype and numerics.should_quantize(dtype)):
+    return False
+  kept = config.lhs_qtype and not (
+      config.use_original_residuals
+      or _tile(config.tile_size) is not None
+      or isinstance(config.lhs_qtype, str)
+      and config.lhs_qtype in ('mxfp8', 'mxfp4', 'nvfp4')
+  )
+  return not kept
+
+
 def _rows_product(
     y: qarray.MaybeQArray,
     g: qarray.MaybeQArray,

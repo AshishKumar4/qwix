@@ -33,6 +33,7 @@ from qwix._src.providers.ptq import (
     PtqProvider,
     quantize_params,
 )
+from qwix._src.providers.qt import grouped_rows_tiled
 from qwix._src.providers.qt import QtProvider, QtRule
 from qwix._src.qconfig import QuantizationProvider, QuantizationRule
 from qwix._src.utils.checkpoint_util import (

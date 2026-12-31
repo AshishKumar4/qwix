@@ -262,7 +262,8 @@ class QtProvider(qconfig.QuantizationProvider):
         config,
         precision,
         preferred_element_type,
-        row_ordinals,
+        # Read, and kept for the backward, by a product that tiles its rows.
+        row_ordinals if ragged_dot_qt.tiles_rows(config, lhs.dtype) else None,
     )
     if out_sharding is None:
       return out
@@ -463,3 +464,19 @@ class QtProvider(qconfig.QuantizationProvider):
     if rule.additional_qt_config:
       qt_config = dataclasses.replace(qt_config, **rule.additional_qt_config)
     return qt_config
+
+
+def grouped_rows_tiled(rule: QtRule, dtype: jax.typing.DTypeLike) -> bool:
+  """Whether a grouped product under `rule` over rows of `dtype` reads its
+  rows' places (`QtProvider.ragged_dot`'s `row_ordinals`,
+  `ragged_dot_qt.tiles_rows`), from the config the provider makes the product:
+  a caller places the rows only for such a product. The config is made without
+  the backward's random rounding, which draws a key and decides no tile."""
+  config = QtProvider([])._create_dot_general_qt_config(
+      dataclasses.replace(rule, bwd_stochastic_rounding=None),
+      '',
+      jax.ShapeDtypeStruct((1, 1), dtype),  # pyrefly: ignore[bad-argument-type]
+      None,  # pyrefly: ignore[bad-argument-type]
+      grouped=True,
+  )
+  return ragged_dot_qt.tiles_rows(config, dtype)
