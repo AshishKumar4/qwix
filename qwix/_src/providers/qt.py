@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import jax
 from jax import numpy as jnp
+from numpy.lib import array_utils
 from qwix._src import averaging
 from qwix._src import qconfig
 from qwix._src.core import conv_general_qt
@@ -359,17 +360,21 @@ class QtProvider(qconfig.QuantizationProvider):
             f'{op_id}_lhs',
             rule.act_batch_axes,
         )
-        rows = {axis % lhs.ndim for axis in rule.act_batch_axes}
-        if grouped and 0 in rows:
-          # Each group's rows averaged by the product, the rule's other batch
-          # axes here.
-          lhs_collect_quant_stat = ragged_dot_qt.Grouped(
-              functools.partial(
-                  self._update_and_get_quant_stat,
-                  f'{op_id}_lhs',
-                  tuple(sorted(rows - {0})),
-              )
+        if grouped:
+          # Checked as a reduction checks them: in range, none twice.
+          rows = array_utils.normalize_axis_tuple(
+              tuple(rule.act_batch_axes), lhs.ndim
           )
+          if 0 in rows:
+            # Each group's rows averaged by the product, the rule's other batch
+            # axes here.
+            lhs_collect_quant_stat = ragged_dot_qt.Grouped(
+                functools.partial(
+                    self._update_and_get_quant_stat,
+                    f'{op_id}_lhs',
+                    tuple(axis for axis in rows if axis),
+                )
+            )
 
     # RHS configs based on whether it's a weight or an activation.
     rhs_qtype = None

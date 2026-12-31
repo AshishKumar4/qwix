@@ -408,6 +408,11 @@ class QtTest(absltest.TestCase):
     rule = dataclasses.replace(rule, act_batch_axes=(1,))
     per_row, stats = served(Grouped(), params, x, sizes)
     self.assertEqual(stats["ragged_dot0_lhs"]["sum_of_absmax"].shape, (40, 1))
+    # Axes a reduction refuses: past the rows' rank, or the rows twice.
+    for axes in ((2,), (0, -2)):
+      rule = dataclasses.replace(rule, act_batch_axes=axes)
+      with self.assertRaises(ValueError):
+        served(Grouped(), params, x, sizes)
     rule = dataclasses.replace(rule, act_static_scale=False)
     dynamic = qwix_model.quantize_model(Grouped(), qt.QtProvider([rule]))
     self.assertTrue(
