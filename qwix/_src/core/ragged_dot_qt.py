@@ -20,7 +20,9 @@ statistic a scale is taken from is the group's, so a group's result does not
 depend on which groups share the call.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -43,6 +45,26 @@ _DRHS_DIMENSION_NUMBERS = jax.lax.RaggedDotDimensionNumbers(
     lhs_ragged_dimensions=[0],
     rhs_group_dimensions=[],
 )
+
+
+_ROWS_SPLIT_OVER: contextvars.ContextVar[tuple[str, ...]] = (
+    contextvars.ContextVar('ragged_dot_qt_rows_split_over', default=())
+)
+
+
+@contextlib.contextmanager
+def rows_split_over(axes: Sequence[str]) -> Iterator[None]:
+  """Within the block, a grouped product's rows are a device's share of rows
+  split over the manual mesh `axes` (in a `jax.shard_map`), a group's rows on
+  several devices: every statistic a scale is taken from over a group's rows
+  spans every device's share, as the product over all of them takes it, a
+  collective over `axes` each, forward and backward. A tile of a group never
+  spans devices: it is a device's own rows."""
+  token = _ROWS_SPLIT_OVER.set(tuple(axes))
+  try:
+    yield
+  finally:
+    _ROWS_SPLIT_OVER.reset(token)
 
 
 class _Blocks(NamedTuple):
@@ -122,7 +144,10 @@ def _fixed(how: qarray.HowToQuantize) -> bool:
 
 
 def _calibrate_rows(
-    rows: jax.Array, how: qarray.HowToQuantize, group_sizes: jax.Array
+    rows: jax.Array,
+    how: qarray.HowToQuantize,
+    group_sizes: jax.Array,
+    over: tuple[str, ...],
 ) -> dict[str, jax.Array]:
   """`qarray.calibrate`, a statistic over rows taken over each group's own.
 
@@ -130,6 +155,7 @@ def _calibrate_rows(
     rows: The array to calibrate, its axis 0 the ragged one.
     how: How to quantize one group's rows.
     group_sizes: The number of rows of each group.
+    over: The manual axes a group's rows are split over (`rows_split_over`).
 
   Returns:
     The statistics, one a row where they are taken over rows, alike for the
@@ -149,19 +175,26 @@ def _calibrate_rows(
   method = how.calibration_method.lower().split(',')[0]
   blocks = _blocks(group_sizes, len(rows), how.tiled_axes.get(0))
 
-  def gathered(reduce, statistic):
+  def gathered(reduce, across, statistic):
     # A last segment for the rows past the groups.
-    return reduce(statistic, blocks.ids, num_segments=blocks.count + 1)[
-        blocks.ids
-    ]
+    held = reduce(statistic, blocks.ids, num_segments=blocks.count + 1)
+    # A group's rows on several devices: its statistic theirs together.
+    if over and blocks.groups is None:
+      held = across(held, over)
+    return held[blocks.ids]
 
   if method == 'rms':
-    total = gathered(jax.ops.segment_sum, jnp.square(calibration['absmax']))
-    held = gathered(jax.ops.segment_sum, jnp.ones_like(total[:, :1]))
+    total = gathered(
+        jax.ops.segment_sum, jax.lax.psum, jnp.square(calibration['absmax'])
+    )
+    held = gathered(
+        jax.ops.segment_sum, jax.lax.psum, jnp.ones_like(total[:, :1])
+    )
     return {'absmax': jnp.sqrt(total / held)}
   return {
       name: gathered(
           jax.ops.segment_min if name == 'min' else jax.ops.segment_max,
+          jax.lax.pmin if name == 'min' else jax.lax.pmax,
           statistic,
       )
       for name, statistic in calibration.items()
@@ -186,6 +219,7 @@ def _collected(
     calibration: dict[str, jax.Array],
     group_sizes: jax.Array,
     collect: Callable[[dict[str, jax.Array]], dict[str, jax.Array]],
+    over: tuple[str, ...],
 ) -> dict[str, jax.Array]:
   """`collect`'s running statistics (a rule's static scale), each group's own.
 
@@ -201,6 +235,7 @@ def _collected(
     calibration: The statistics of each row.
     group_sizes: The number of rows of each group.
     collect: What averages a statistic of each group over calls (`Grouped`).
+    over: The manual axes a group's rows are split over (`rows_split_over`).
 
   Returns:
     The statistics of each row, its group's.
@@ -208,16 +243,18 @@ def _collected(
   rows = len(next(iter(calibration.values())))
   groups = len(group_sizes)
   blocks = _blocks(group_sizes, rows, None)
-  present = (group_sizes > 0).astype(jnp.float32)[:, None]
-  held = jnp.maximum(group_sizes, 1).astype(jnp.float32)[:, None]
-  stated = {
+  sums = {
       name: jax.ops.segment_sum(
           value.astype(jnp.float32), blocks.ids, num_segments=groups
       )
-      / held
-      * present
       for name, value in calibration.items()
   }
+  sizes = group_sizes
+  if over:  # A group's rows on several devices: its mean over all of them.
+    sums, sizes = jax.lax.psum((sums, sizes), over)
+  present = (sizes > 0).astype(jnp.float32)[:, None]
+  held = jnp.maximum(sizes, 1).astype(jnp.float32)[:, None]
+  stated = {name: value / held * present for name, value in sums.items()}
   averaged = dict(collect({**stated, 'present': present}))
   seen = averaged.pop('present')
   ever = seen > 0
@@ -382,8 +419,10 @@ def ragged_dot_qt_fwd(
     config: RaggedDotQtConfig,
     precision: jax.lax.PrecisionLike,
     preferred_element_type: jax.typing.DTypeLike | None,
+    over: tuple[str, ...],
 ):
   """Forward pass for ragged_dot_qt custom VJP."""
+  del over  # Its statistics' are the caller's (`ragged_dot_qt`).
   lhs_in, rhs_in = lhs, rhs
   if lhs_calibration is not None:
     lhs = _quantize(lhs, lhs_calibration, config.lhs_qtype)
@@ -407,6 +446,7 @@ def ragged_dot_qt_fwd(
 def ragged_dot_qt_bwd(
     precision: jax.lax.PrecisionLike,
     preferred_element_type: jax.typing.DTypeLike | None,
+    over: tuple[str, ...],
     residuals,
     g: jax.Array,
 ):
@@ -444,7 +484,7 @@ def ragged_dot_qt_bwd(
     )
     g_for_dlhs = _quantize(
         g_for_dlhs,
-        _calibrate_rows(g_for_dlhs, how, group_sizes),
+        _calibrate_rows(g_for_dlhs, how, group_sizes, over),
         config.dlhs_grad_qtype,
         config.dlhs_stochastic_rounding_noise_fn,
     )
@@ -489,7 +529,7 @@ def ragged_dot_qt_bwd(
     )
     g_for_drhs = _quantize(
         g_for_drhs,
-        _calibrate_rows(g_for_drhs, how, group_sizes),
+        _calibrate_rows(g_for_drhs, how, group_sizes, over),
         config.drhs_grad_qtype,
         config.drhs_stochastic_rounding_noise_fn,
     )
@@ -506,7 +546,9 @@ def ragged_dot_qt_bwd(
         config.drhs_residual_calibration_method,
     )
     y = _quantize(
-        y, _calibrate_rows(y, how, group_sizes), config.drhs_residual_qtype
+        y,
+        _calibrate_rows(y, how, group_sizes, over),
+        config.drhs_residual_qtype,
     )
   drhs = _rows_product(
       y,
@@ -530,7 +572,7 @@ def ragged_dot_qt_bwd(
   return dlhs, drhs, None, None, None, None
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8))
 def ragged_dot_qt_fwd_bwd(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -540,6 +582,7 @@ def ragged_dot_qt_fwd_bwd(
     config: RaggedDotQtConfig,
     precision: jax.lax.PrecisionLike,
     preferred_element_type: jax.typing.DTypeLike | None,
+    over: tuple[str, ...],
 ) -> jax.Array:
   """ragged_dot custom VJP."""
   result, _ = ragged_dot_qt_fwd(
@@ -551,6 +594,7 @@ def ragged_dot_qt_fwd_bwd(
       config,
       precision,
       preferred_element_type,
+      over,
   )
   return result
 
@@ -579,6 +623,8 @@ def ragged_dot_qt(
   Returns:
     Each row times its group's matrix, [M, N].
   """
+  # Read as the product is traced: its backward, traced later, reads it so.
+  over = _ROWS_SPLIT_OVER.get()
   lhs_calibration = rhs_calibration = None
   if config.lhs_qtype and numerics.should_quantize(lhs.dtype):
     how = _how(
@@ -588,10 +634,10 @@ def ragged_dot_qt(
         config.tile_size,
         config.lhs_calibration_method,
     )
-    lhs_calibration = _calibrate_rows(lhs, how, group_sizes)
+    lhs_calibration = _calibrate_rows(lhs, how, group_sizes, over)
     collect = config.lhs_collect_quant_stat
     if isinstance(collect, Grouped) and not _fixed(how):
-      lhs_calibration = _collected(lhs_calibration, group_sizes, collect)
+      lhs_calibration = _collected(lhs_calibration, group_sizes, collect, over)
     elif collect:
       lhs_calibration = collect(lhs_calibration)
   if config.sparsity_rule is not None:
@@ -616,4 +662,5 @@ def ragged_dot_qt(
       config,
       precision,
       preferred_element_type,
+      over,
   )

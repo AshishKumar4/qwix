@@ -322,6 +322,76 @@ class RaggedDotQtTest(parameterized.TestCase):
     self.assertLessEqual(_mae(first[1], both[1][:16]), 1e-6)
     self.assertLessEqual(_mae(first[2], both[2][:1]), 1e-6)
 
+  def test_a_group_split_over_devices_takes_one_scale(self):
+    """A group's rows split over a manual axis, each device holding a share,
+    quantize as all of them do on one device, forward and backward: the
+    backward, traced past the block, reads it as its forward did."""
+    if jax.device_count() < 2:
+      self.skipTest("needs two devices")
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        lhs_qtype=jnp.int8,
+        rhs_qtype=jnp.int8,
+        dlhs_grad_qtype=jnp.int8,
+        drhs_grad_qtype=jnp.int8,
+    )
+    # Each device's share: 8 rows of each group, the second's 1000 larger.
+    key = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(key[0], (2, 16, 32)).at[1].multiply(1e3)
+    rhs = jax.random.normal(key[1], (2, 32, 8))
+    g = jax.random.normal(key[2], (2, 16, 8)).at[1].multiply(1e3)
+    sizes = jnp.array([8, 8], jnp.int32)
+    mesh = jax.sharding.Mesh(jax.devices()[:2], ("rows",))
+    spec = jax.sharding.PartitionSpec
+
+    def split(over):
+      def body(lhs, rhs, g):
+        with ragged_dot_qt.rows_split_over(over):
+          out, pull = jax.vjp(
+              lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+              lhs[0],
+              rhs,
+          )
+        dlhs, drhs = pull(g[0])
+        return out[None], dlhs[None], jax.lax.psum(drhs, "rows")
+
+      return jax.jit(
+          jax.shard_map(
+              body,
+              mesh=mesh,
+              in_specs=(spec("rows"), spec(), spec("rows")),
+              out_specs=(spec("rows"), spec("rows"), spec()),
+          )
+      )(lhs, rhs, g)
+
+    # One device's: each group's rows of both shares together.
+    def whole(x):
+      return jnp.concatenate([x[0, :8], x[1, :8], x[0, 8:], x[1, 8:]])
+
+    def back(x):
+      return jnp.stack([
+          jnp.concatenate([x[:8], x[16:24]]),
+          jnp.concatenate([x[8:16], x[24:]]),
+      ])
+
+    @jax.jit
+    def alone(lhs, rhs, g):
+      out, pull = jax.vjp(
+          lambda l, r: ragged_dot_qt.ragged_dot_qt(
+              l, r, jnp.array([16, 16], jnp.int32), config
+          ),
+          whole(lhs),
+          rhs,
+      )
+      dlhs, drhs = pull(whole(g))
+      return back(out), back(dlhs), drhs
+
+    expected = alone(lhs, rhs, g)
+    found = split(("rows",))
+    for name, a, b in zip(("out", "dlhs", "drhs"), expected, found):
+      self.assertLessEqual(_mae(a, b), 1e-6, name)
+    # Each device's own statistics alone part from them.
+    self.assertGreater(_mae(expected[2], split(())[2]), 1e-3)
+
   @parameterized.named_parameters(
       dict(testcase_name="groups"),
       dict(testcase_name="tiles", drhs_tile_size=16),
