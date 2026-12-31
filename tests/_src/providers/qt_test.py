@@ -483,6 +483,18 @@ class QtTest(absltest.TestCase):
             True,
             True,
         ),
+        # A static scale averaged over the columns' tiles tiles nothing.
+        (
+            {
+                "tile_size": 8,
+                "act_static_scale": True,
+                "act_batch_axes": (1,),
+                "additional_qt_config": tiled
+                | {"use_original_residuals": False},
+            },
+            False,
+            False,
+        ),
         # A tile of every column, and a constant range, tile nothing.
         (
             {

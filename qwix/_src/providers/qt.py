@@ -387,15 +387,19 @@ class QtProvider(qconfig.QuantizationProvider):
         )
         if grouped:
           rows = _checked_axes(rule.act_batch_axes, lhs.ndim)
+          others = tuple(axis for axis in rows if axis)
           if 0 in rows:
             # Each group's rows averaged by the product, the rule's other batch
             # axes here.
             lhs_collect_quant_stat = ragged_dot_qt.Grouped(
                 functools.partial(
-                    self._update_and_get_quant_stat,
-                    f'{op_id}_lhs',
-                    tuple(axis for axis in rows if axis),
-                )
+                    self._update_and_get_quant_stat, f'{op_id}_lhs', others
+                ),
+                others,
+            )
+          else:
+            lhs_collect_quant_stat = ragged_dot_qt.Averaged(
+                lhs_collect_quant_stat, rows
             )
 
     # RHS configs based on whether it's a weight or an activation.
