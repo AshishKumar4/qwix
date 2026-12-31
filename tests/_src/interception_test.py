@@ -161,6 +161,51 @@ class InterceptionTest(absltest.TestCase):
     self.assertEqual(seen, [(20,), (20,), (20, 21)])
     self.assertIsNone(interception.active_interception_token())
 
+  def test_a_suspended_interceptor_resumes_for_an_explicit_call_of_its_scope(self):
+    seen = []
+
+    def replaced_sin(v):
+      return jnp.sin(v) + 10
+
+    interceptor = lambda: interception.Interceptor(
+        mapping={"jax.numpy.sin": replaced_sin}, id=30
+    )
+
+    def inner(x):
+      seen.append(interception.active_interception_token())
+      return jnp.sin(x)
+
+    wrapped_inner = interception.wrap_func_intercepted(
+        inner, interceptor, disable_jit=True
+    )
+
+    def suspended(x):
+      # A plain function stays unintercepted under the suspension; an explicit
+      # call of the suspended interceptor's own scope intercepts while it runs,
+      # and the suspension holds again after it.
+      return jnp.sin(x), wrapped_inner(x), jnp.sin(x)
+
+    def outer(x):
+      seen.append(interception.active_interception_token())
+      return interception.disable_interceptions(suspended)(x)
+
+    wrapped_outer = interception.wrap_func_intercepted(
+        outer, interceptor, disable_jit=True
+    )
+    self.assertEqual(wrapped_outer(0.0), (0.0, 10.0, 0.0))
+    # The resumed call's scope names the interceptor once more, so a scope
+    # read within it is told from the suspended one around it.
+    self.assertEqual(seen, [(30,), (30, 30)])
+    self.assertIsNone(interception.active_interception_token())
+    # Within its own scope and not suspended, a call of the scope is its own:
+    # the interception is applied once (non-recursive).
+    self.assertEqual(
+        interception.wrap_func_intercepted(
+            lambda x: wrapped_inner(x), interceptor, disable_jit=True
+        )(0.0),
+        10.0,
+    )
+
   def test_interception_thread_local(self):
     # Interception is thread-local.
     lock1 = threading.Lock()
