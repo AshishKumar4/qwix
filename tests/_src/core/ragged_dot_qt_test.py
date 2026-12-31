@@ -353,10 +353,10 @@ class RaggedDotQtTest(parameterized.TestCase):
     # One device's: each group's rows of both devices together.
     both = jnp.concatenate([mine[0, :8], mine[1, :8], mine[0, 8:], mine[1, 8:]])
 
-    def grads(lhs, rhs, g, sizes, ordinals=None):
+    def grads(lhs, rhs, g, sizes, ordinals=None, over=()):
       out, pull = jax.vjp(
           lambda l, r: ragged_dot_qt.ragged_dot_qt(
-              l, r, sizes, config, ordinals=ordinals
+              l, r, sizes, config, ordinals=ordinals, rows_split_over=over
           ),
           lhs,
           rhs,
@@ -383,10 +383,14 @@ class RaggedDotQtTest(parameterized.TestCase):
     spec = jax.sharding.PartitionSpec
 
     def body(lhs, rhs, g, ordinals):
-      with ragged_dot_qt.rows_split_over(("rows",)):
-        out, dlhs, drhs = grads(
-            lhs[0], rhs, g[0], jnp.array([8, 4], jnp.int32), ordinals[0]
-        )
+      out, dlhs, drhs = grads(
+          lhs[0],
+          rhs,
+          g[0],
+          jnp.array([8, 4], jnp.int32),
+          ordinals[0],
+          ("rows",),
+      )
       return out[None], dlhs[None], drhs
 
     split = jax.jit(
@@ -412,9 +416,8 @@ class RaggedDotQtTest(parameterized.TestCase):
   def test_a_group_split_over_devices_takes_one_scale(self, **options):
     """A group's rows split over a manual axis, each device holding a share,
     quantize as all of them do on one device, forward and backward, its tiles
-    over both shares, one crossing them: the backward, traced past the block,
-    reads it as its forward did, and a function jitted outside it is traced
-    again within it."""
+    over both shares, one crossing them; each device's own statistics alone,
+    the product not told the axis, part from them."""
     if jax.device_count() < 2:
       self.skipTest("needs two devices")
     config = ragged_dot_qt.RaggedDotQtConfig(
@@ -435,16 +438,21 @@ class RaggedDotQtTest(parameterized.TestCase):
     mesh = jax.sharding.Mesh(jax.devices()[:2], ("rows",))
     spec = jax.sharding.PartitionSpec
 
-    def body(lhs, rhs, g):
-      out, pull = jax.vjp(
-          lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
-          lhs[0],
-          rhs,
-      )
-      # The matrix's gradient, it the same on every device, summed over
-      # them, as `jax.lax.ragged_dot`'s is.
-      dlhs, drhs = pull(g[0])
-      return out[None], dlhs[None], drhs
+    def body(over):
+      def run(lhs, rhs, g):
+        out, pull = jax.vjp(
+            lambda l, r: ragged_dot_qt.ragged_dot_qt(
+                l, r, sizes, config, rows_split_over=over
+            ),
+            lhs[0],
+            rhs,
+        )
+        # The matrix's gradient, it the same on every device, summed over
+        # them, as `jax.lax.ragged_dot`'s is.
+        dlhs, drhs = pull(g[0])
+        return out[None], dlhs[None], drhs
+
+      return run
 
     def mapped(body):
       return jax.jit(
@@ -483,25 +491,10 @@ class RaggedDotQtTest(parameterized.TestCase):
         self.assertLessEqual(_mae(a, b), 1e-6, name)
 
     expected = alone(lhs, rhs, g)
-    split = mapped(body)
-    apart = split(lhs, rhs, g)
-    with ragged_dot_qt.rows_split_over(("rows",)):
-      held(expected, split(lhs, rhs, g))
-    # Each device's own statistics alone part from them, again outside.
+    held(expected, mapped(body(("rows",)))(lhs, rhs, g))
+    # Each device's own statistics alone part from them.
+    apart = mapped(body(()))(lhs, rhs, g)
     self.assertGreater(_mae(expected[2], apart[2]), 1e-3)
-    self.assertLessEqual(_mae(apart[2], split(lhs, rhs, g)[2]), 0)
-
-    def past(lhs, rhs, g):
-      with ragged_dot_qt.rows_split_over(("rows",)):
-        out, pull = jax.vjp(
-            lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
-            lhs[0],
-            rhs,
-        )
-      dlhs, drhs = pull(g[0])
-      return out[None], dlhs[None], drhs
-
-    held(expected, mapped(past)(lhs, rhs, g))
 
   @parameterized.named_parameters(
       dict(testcase_name="groups"),

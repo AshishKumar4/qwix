@@ -20,8 +20,7 @@ statistic a scale is taken from is the group's, so a group's result does not
 depend on which groups share the call.
 """
 
-from collections.abc import Callable, Iterator, Sequence
-import contextlib
+from collections.abc import Callable, Sequence
 import dataclasses
 import functools
 import math
@@ -44,24 +43,6 @@ _DRHS_DIMENSION_NUMBERS = jax.lax.RaggedDotDimensionNumbers(
     lhs_ragged_dimensions=[0],
     rhs_group_dimensions=[],
 )
-
-
-# A context JAX keys its traces and compiles on: a function jitted outside it
-# is traced again within it, its collectives its own.
-_ROWS_SPLIT_OVER = jax.make_user_context(())
-
-
-@contextlib.contextmanager
-def rows_split_over(axes: Sequence[str]) -> Iterator[None]:
-  """Within the block, a grouped product's rows are a device's share of rows
-  split over the manual mesh `axes` (in a `jax.shard_map`), a group's rows on
-  several devices, in the devices' order along `axes`: every statistic a scale
-  is taken from over a group's rows, or over a tile of them, spans every
-  device's share, as the product over all of them takes it, a collective over
-  `axes` each, forward and backward. A group's tiles are its rows' over every
-  device, a tile's size its whole group's where it is a share."""
-  with _ROWS_SPLIT_OVER(tuple(axes)):
-    yield
 
 
 class _Blocks(NamedTuple):
@@ -853,6 +834,7 @@ def ragged_dot_qt(
     precision: jax.lax.PrecisionLike = None,
     preferred_element_type: jax.typing.DTypeLike | None = None,
     ordinals: jax.Array | None = None,
+    rows_split_over: Sequence[str] = (),
 ) -> jax.Array:
   """Quantized ragged_dot with backpropagation support.
 
@@ -865,16 +847,25 @@ def ragged_dot_qt(
     preferred_element_type: The dtype the products accumulate and return in.
     ordinals: Where a group's rows stand out of the order its tiles take them,
       each row's place in it, [M]: any integers ordering a group's rows, every
-      device's of one order under `rows_split_over`. A tile is then every
+      device's of one order along `rows_split_over`. A tile is then every
       tile's rows of a group in that order, wherever they stand, and the
       product of tiled rows takes each row with its tile's scale before the
       sum. None: the rows stand in it, each device's after those before it.
+    rows_split_over: The manual mesh axes (in a `jax.shard_map`) the rows are
+      a device's share of rows split over, a group's rows on several devices
+      in the devices' order along them: every statistic a scale is taken from
+      over a group's rows, or over a tile of them, spans every device's share,
+      as the product over all of them takes it, a collective over the axes
+      each, forward and backward; a group's tiles are its rows' over every
+      device, a tile's size its whole group's where it is a share. An argument
+      of the call, not a context: a context JAX keys every trace on would key
+      programs the product is no part of, apart in a process that imported
+      Qwix from one that did not.
 
   Returns:
     Each row times its group's matrix, [M, N].
   """
-  # Read as the product is traced: its backward, traced later, reads it so.
-  over = _ROWS_SPLIT_OVER.value
+  over = tuple(rows_split_over)
   # Under a shard_map that checks how values vary over its manual axes, an
   # operand the same on every device the others vary over enters the product
   # varying over them too, as `jax.lax.ragged_dot`'s own do: its gradient, each

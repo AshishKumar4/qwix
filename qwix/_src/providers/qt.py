@@ -228,13 +228,15 @@ class QtProvider(qconfig.QuantizationProvider):
       preferred_element_type: jax.typing.DTypeLike | None = None,
       group_offset: jax.Array | None = None,
       row_ordinals: jax.Array | None = None,
+      rows_split_over: Sequence[str] = (),
       **kwargs: Any,
   ) -> jax.Array:
     """QT ragged_dot: an unquantized one takes the caller's options as given,
     and a quantized one is placed where the caller's `out_sharding` says, its
     rows' places in their tiles' order `row_ordinals` where they stand out of
-    it (`ragged_dot_qt.ragged_dot_qt`'s `ordinals`), which an unquantized one,
-    holding no tiles, has no use for."""
+    it (`ragged_dot_qt.ragged_dot_qt`'s `ordinals`) and the manual axes its rows
+    are split over `rows_split_over` (`ragged_dot_qt.ragged_dot_qt`'s), which an
+    unquantized one, holding no statistics, has no use for."""
     rule, op_id = self._get_current_rule_and_op_id('ragged_dot')
     if rule is None or rule.weight_qtype is None:
       return jax.lax.ragged_dot(
@@ -266,6 +268,7 @@ class QtProvider(qconfig.QuantizationProvider):
         row_ordinals
         if ragged_dot_qt.reads(config, lhs.dtype, lhs.shape[-1]).places
         else None,
+        rows_split_over,
     )
     if out_sharding is None:
       return out
