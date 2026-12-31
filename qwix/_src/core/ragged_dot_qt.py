@@ -22,7 +22,6 @@ depend on which groups share the call.
 
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
-import contextvars
 import dataclasses
 import functools
 import math
@@ -47,29 +46,27 @@ _DRHS_DIMENSION_NUMBERS = jax.lax.RaggedDotDimensionNumbers(
 )
 
 
-_ROWS_SPLIT_OVER: contextvars.ContextVar[tuple[str, ...]] = (
-    contextvars.ContextVar('ragged_dot_qt_rows_split_over', default=())
-)
+# A context JAX keys its traces and compiles on: a function jitted outside it
+# is traced again within it, its collectives its own.
+_ROWS_SPLIT_OVER = jax.make_user_context(())
 
 
 @contextlib.contextmanager
 def rows_split_over(axes: Sequence[str]) -> Iterator[None]:
   """Within the block, a grouped product's rows are a device's share of rows
   split over the manual mesh `axes` (in a `jax.shard_map`), a group's rows on
-  several devices: every statistic a scale is taken from over a group's rows
-  spans every device's share, as the product over all of them takes it, a
-  collective over `axes` each, forward and backward. A tile of a group never
-  spans devices: it is a device's own rows."""
-  token = _ROWS_SPLIT_OVER.set(tuple(axes))
-  try:
+  several devices, in the devices' order along `axes`: every statistic a scale
+  is taken from over a group's rows, or over a tile of them, spans every
+  device's share, as the product over all of them takes it, a collective over
+  `axes` each, forward and backward. A group's tiles are its rows' over every
+  device, a tile's size its whole group's where it is a share."""
+  with _ROWS_SPLIT_OVER(tuple(axes)):
     yield
-  finally:
-    _ROWS_SPLIT_OVER.reset(token)
 
 
 class _Blocks(NamedTuple):
-  """A grouped product's blocks of rows, in row order: its groups, or each
-  group's tiles.
+  """A grouped product's blocks of a device's rows, in row order: its groups,
+  or the rows of each of a group's tiles it holds.
 
   Attributes:
     ids: The block of each row, `count` for a row past the groups.
@@ -77,6 +74,9 @@ class _Blocks(NamedTuple):
     sizes: The rows of each block, none past the last block.
     first: The first row of each block.
     groups: The group of each block, None where each block is its group.
+    tiles: The tile of each block among every device's (`rows_split_over`),
+      `shared` for a block of no rows; None where each block is its group.
+    shared: How many tiles every device's rows may hold together.
   """
 
   ids: jax.Array
@@ -84,14 +84,20 @@ class _Blocks(NamedTuple):
   sizes: jax.Array
   first: jax.Array
   groups: jax.Array | None
+  tiles: jax.Array | None
+  shared: int
 
 
 def _blocks(
-    group_sizes: jax.Array, rows: int, tile_size: int | float | None
+    group_sizes: jax.Array,
+    rows: int,
+    tile_size: int | float | None,
+    over: tuple[str, ...],
 ) -> _Blocks:
-  """The blocks of `rows` rows in `group_sizes`' groups: each group, or each
-  `tile_size` rows of one from its first (a float: that share of the group's
-  rows, at least one)."""
+  """The blocks of `rows` rows in `group_sizes`' groups: each group, or the
+  rows of each of its tiles, every `tile_size` rows of the group from its first
+  (a float: that share of the group's rows, at least one), a group's rows being
+  every device's along `over` (`rows_split_over`) in the devices' order."""
   groups = len(group_sizes)
   ends = jnp.cumsum(group_sizes)
   starts = ends - group_sizes
@@ -99,42 +105,59 @@ def _blocks(
   of = jnp.searchsorted(ends, index, side='right')
   last = max(rows - 1, 0)
   if tile_size is None:
-    return _Blocks(of, groups, group_sizes, jnp.minimum(starts, last), None)
+    first = jnp.minimum(starts, last)
+    return _Blocks(of, groups, group_sizes, first, None, None, groups)
+  devices = math.prod(jax.lax.axis_size(axis) for axis in over)
+  whole, before = group_sizes, jnp.zeros_like(group_sizes)
+  if over:
+    # Each device's rows of each group, and those of the devices before this.
+    every = jax.lax.all_gather(group_sizes, over).reshape(devices, groups)
+    earlier = jnp.arange(devices)[:, None] < jax.lax.axis_index(over)
+    whole, before = every.sum(0), jnp.where(earlier, every, 0).sum(0)
+  total = rows * devices
   if isinstance(tile_size, float):
-    tile = jnp.maximum(
-        jnp.round(group_sizes * tile_size).astype(group_sizes.dtype), 1
-    )
+    tile = jnp.maximum(jnp.round(whole * tile_size).astype(whole.dtype), 1)
     # A tile of one row holds a share under 1.5 rows, and a wider one, the
     # share rounded, two thirds of it at least: no group has more tiles than
     # 1.5 over the share, one more for the share's float rounding.
-    most = groups * (math.ceil(1.5 / tile_size) + 1)
+    most = math.ceil(1.5 / tile_size) + 1
+    shared, mine = groups * most, groups * (most + 1)
   else:
-    tile = jnp.full_like(group_sizes, tile_size)
+    tile = jnp.full_like(whole, tile_size)
     # A group's last tile is all that may hold fewer rows than a tile.
-    most = groups + rows // tile_size
-  count = max(min(most, rows), 1)
-  tiles = (group_sizes + tile - 1) // tile
-  tile_ends = jnp.cumsum(tiles)
-  tile_starts = tile_ends - tiles
-  block = jnp.arange(count)
-  group = jnp.searchsorted(tile_ends, block, side='right')
-  held = jnp.minimum(group, groups - 1)
-  within = (block - tile_starts[held]) * tile[held]
-  row = jnp.minimum(of, groups - 1)
+    shared, mine = groups + total // tile_size, 2 * groups + rows // tile_size
+  shared = max(min(shared, total), 1)
+  # A device's share of a group's rows meets one tile more than it fills.
+  count = max(min(mine if over else shared, rows), 1)
+  tiles = (whole + tile - 1) // tile
+  row, own = jnp.minimum(of, groups - 1), of < groups
+  place = jnp.where(
+      own,
+      jnp.cumsum(tiles)[row]
+      - tiles[row]
+      + (before[row] + index - starts[row]) // tile[row],
+      shared,
+  )
+  # A block: each run of rows of one tile.
+  ids = jnp.where(
+      own, jnp.cumsum(jnp.append(True, place[1:] != place[:-1])) - 1, count
+  )
+  sizes = jax.ops.segment_sum(jnp.ones_like(of), ids, num_segments=count)
+  filled = sizes > 0
   return _Blocks(
-      ids=jnp.where(
-          of < groups,
-          tile_starts[row] + (index - starts[row]) // tile[row],
-          count,
-      ),
+      ids=ids,
       count=count,
-      sizes=jnp.where(
-          group < groups,
-          jnp.clip(group_sizes[held] - within, 0, tile[held]),
-          0,
+      sizes=sizes.astype(group_sizes.dtype),
+      first=jnp.minimum(
+          jax.ops.segment_min(index, ids, num_segments=count), last
       ),
-      first=jnp.minimum(starts[held] + within, last),
-      groups=group,
+      groups=jnp.where(
+          filled, jax.ops.segment_max(of, ids, num_segments=count), groups
+      ),
+      tiles=jnp.where(
+          filled, jax.ops.segment_max(place, ids, num_segments=count), shared
+      ),
+      shared=shared,
   )
 
 
@@ -173,14 +196,20 @@ def _calibrate_rows(
   if _fixed(how):  # A constant range, no statistic of the rows.
     return calibration
   method = how.calibration_method.lower().split(',')[0]
-  blocks = _blocks(group_sizes, len(rows), how.tiled_axes.get(0))
+  blocks = _blocks(group_sizes, len(rows), how.tiled_axes.get(0), over)
 
   def gathered(reduce, across, statistic):
     # A last segment for the rows past the groups.
     held = reduce(statistic, blocks.ids, num_segments=blocks.count + 1)
-    # A group's rows on several devices: its statistic theirs together.
-    if over and blocks.groups is None:
+    # A group's rows on several devices: its statistic, or its tile's, theirs
+    # together.
+    if over and blocks.tiles is None:
       held = across(held, over)
+    elif over:
+      place = jnp.append(blocks.tiles, blocks.shared)
+      held = across(
+          reduce(held, place, num_segments=blocks.shared + 1), over
+      )[place]
     return held[blocks.ids]
 
   if method == 'rms':
@@ -242,7 +271,7 @@ def _collected(
   """
   rows = len(next(iter(calibration.values())))
   groups = len(group_sizes)
-  blocks = _blocks(group_sizes, rows, None)
+  blocks = _blocks(group_sizes, rows, None, over)
   sums = {
       name: jax.ops.segment_sum(
           value.astype(jnp.float32), blocks.ids, num_segments=groups
@@ -332,6 +361,7 @@ def _rows_product(
     g: qarray.MaybeQArray,
     group_sizes: jax.Array,
     tile_size: int | float | None,
+    over: tuple[str, ...],
     precision: jax.lax.PrecisionLike,
     preferred_element_type: jax.typing.DTypeLike | None,
 ) -> jax.Array:
@@ -350,6 +380,7 @@ def _rows_product(
     group_sizes: The number of rows of each group.
     tile_size: The rows of each block holding one scale of each operand, of
       a group's (`_tile`; None: the group).
+    over: The manual axes a group's rows are split over (`rows_split_over`).
     precision: The precision of the product.
     preferred_element_type: The dtype the product returns in.
 
@@ -373,7 +404,7 @@ def _rows_product(
         preferred_element_type=preferred_element_type,
     )
   (y_codes, y_scale), (g_codes, g_scale) = y_coded, g_coded
-  blocks = _blocks(group_sizes, len(y_codes), tile_size)
+  blocks = _blocks(group_sizes, len(y_codes), tile_size, over)
   accumulator, result = qarray.get_accumulator_and_result_type(
       *(
           codes if scale is None else qarray.QArray(codes, scale)
@@ -471,7 +502,7 @@ def ragged_dot_qt_bwd(
       # its group's.
       assert y.zero_point is None and y.qtype == y.qvalue.dtype
       groups = jnp.minimum(
-          _blocks(group_sizes, len(g), None).ids, len(rhs_in) - 1
+          _blocks(group_sizes, len(g), None, ()).ids, len(rhs_in) - 1
       )
       g_for_dlhs = g * y.scale[groups if len(y.scale) > 1 else 0 * groups, 0]
       y = y.qvalue
@@ -555,6 +586,7 @@ def ragged_dot_qt_bwd(
       g_for_drhs,
       group_sizes,
       tile,
+      over,
       precision,
       preferred_element_type,
   ).astype(rhs_in.dtype)
@@ -624,7 +656,7 @@ def ragged_dot_qt(
     Each row times its group's matrix, [M, N].
   """
   # Read as the product is traced: its backward, traced later, reads it so.
-  over = _ROWS_SPLIT_OVER.get()
+  over = _ROWS_SPLIT_OVER.value
   lhs_calibration = rhs_calibration = None
   if config.lhs_qtype and numerics.should_quantize(lhs.dtype):
     how = _how(

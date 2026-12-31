@@ -322,10 +322,17 @@ class RaggedDotQtTest(parameterized.TestCase):
     self.assertLessEqual(_mae(first[1], both[1][:16]), 1e-6)
     self.assertLessEqual(_mae(first[2], both[2][:1]), 1e-6)
 
-  def test_a_group_split_over_devices_takes_one_scale(self):
+  @parameterized.named_parameters(
+      dict(testcase_name="groups"),
+      dict(testcase_name="tiles", drhs_tile_size=12),
+      dict(testcase_name="tile_share", drhs_tile_size=0.75),
+  )
+  def test_a_group_split_over_devices_takes_one_scale(self, **options):
     """A group's rows split over a manual axis, each device holding a share,
-    quantize as all of them do on one device, forward and backward: the
-    backward, traced past the block, reads it as its forward did."""
+    quantize as all of them do on one device, forward and backward, its tiles
+    over both shares, one crossing them: the backward, traced past the block,
+    reads it as its forward did, and a function jitted outside it is traced
+    again within it."""
     if jax.device_count() < 2:
       self.skipTest("needs two devices")
     config = ragged_dot_qt.RaggedDotQtConfig(
@@ -333,6 +340,7 @@ class RaggedDotQtTest(parameterized.TestCase):
         rhs_qtype=jnp.int8,
         dlhs_grad_qtype=jnp.int8,
         drhs_grad_qtype=jnp.int8,
+        **options,
     )
     # Each device's share: 8 rows of each group, the second's 1000 larger.
     key = jax.random.split(jax.random.key(0), 3)
@@ -343,17 +351,16 @@ class RaggedDotQtTest(parameterized.TestCase):
     mesh = jax.sharding.Mesh(jax.devices()[:2], ("rows",))
     spec = jax.sharding.PartitionSpec
 
-    def split(over):
-      def body(lhs, rhs, g):
-        with ragged_dot_qt.rows_split_over(over):
-          out, pull = jax.vjp(
-              lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
-              lhs[0],
-              rhs,
-          )
-        dlhs, drhs = pull(g[0])
-        return out[None], dlhs[None], jax.lax.psum(drhs, "rows")
+    def body(lhs, rhs, g):
+      out, pull = jax.vjp(
+          lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+          lhs[0],
+          rhs,
+      )
+      dlhs, drhs = pull(g[0])
+      return out[None], dlhs[None], jax.lax.psum(drhs, "rows")
 
+    def mapped(body):
       return jax.jit(
           jax.shard_map(
               body,
@@ -361,9 +368,9 @@ class RaggedDotQtTest(parameterized.TestCase):
               in_specs=(spec("rows"), spec(), spec("rows")),
               out_specs=(spec("rows"), spec("rows"), spec()),
           )
-      )(lhs, rhs, g)
+      )
 
-    # One device's: each group's rows of both shares together.
+    # One device's: each group's rows of both shares together, in order.
     def whole(x):
       return jnp.concatenate([x[0, :8], x[1, :8], x[0, 8:], x[1, 8:]])
 
@@ -385,12 +392,30 @@ class RaggedDotQtTest(parameterized.TestCase):
       dlhs, drhs = pull(whole(g))
       return back(out), back(dlhs), drhs
 
+    def held(expected, found):
+      for name, a, b in zip(("out", "dlhs", "drhs"), expected, found):
+        self.assertLessEqual(_mae(a, b), 1e-6, name)
+
     expected = alone(lhs, rhs, g)
-    found = split(("rows",))
-    for name, a, b in zip(("out", "dlhs", "drhs"), expected, found):
-      self.assertLessEqual(_mae(a, b), 1e-6, name)
-    # Each device's own statistics alone part from them.
-    self.assertGreater(_mae(expected[2], split(())[2]), 1e-3)
+    split = mapped(body)
+    apart = split(lhs, rhs, g)
+    with ragged_dot_qt.rows_split_over(("rows",)):
+      held(expected, split(lhs, rhs, g))
+    # Each device's own statistics alone part from them, again outside.
+    self.assertGreater(_mae(expected[2], apart[2]), 1e-3)
+    self.assertLessEqual(_mae(apart[2], split(lhs, rhs, g)[2]), 0)
+
+    def past(lhs, rhs, g):
+      with ragged_dot_qt.rows_split_over(("rows",)):
+        out, pull = jax.vjp(
+            lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+            lhs[0],
+            rhs,
+        )
+      dlhs, drhs = pull(g[0])
+      return out[None], dlhs[None], jax.lax.psum(drhs, "rows")
+
+    held(expected, mapped(past)(lhs, rhs, g))
 
   @parameterized.named_parameters(
       dict(testcase_name="groups"),
