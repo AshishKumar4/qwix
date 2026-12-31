@@ -323,6 +323,85 @@ class RaggedDotQtTest(parameterized.TestCase):
     self.assertLessEqual(_mae(first[2], both[2][:1]), 1e-6)
 
   @parameterized.named_parameters(
+      dict(testcase_name="tiles", drhs_tile_size=6),
+      dict(testcase_name="tile_share", drhs_tile_size=0.375),
+  )
+  def test_rows_out_of_order_tile_in_their_order(self, drhs_tile_size):
+    """A group's rows standing out of their tiles' order, on one device or as
+    two runs of them on each of two, quantize as the rows in order do on one
+    device, forward and backward, with their places in it
+    (`rows_ordered_by`); as they stand, a tile holds other rows."""
+    config = ragged_dot_qt.RaggedDotQtConfig(
+        lhs_qtype=jnp.int8,
+        rhs_qtype=jnp.int8,
+        dlhs_grad_qtype=jnp.int8,
+        drhs_grad_qtype=jnp.int8,
+        drhs_tile_size=drhs_tile_size,
+    )
+    # Two groups of 16 and 8 rows in order; rows 4 to 7 hold a cotangent 1000
+    # larger and an input 1000 smaller, every row's sum alike in the matrix's
+    # gradient: a tile holding one of them rounds the others' away.
+    key = jax.random.split(jax.random.key(0), 3)
+    big = jnp.zeros(24).at[4:8].set(1.0)[:, None]
+    lhs = jax.random.normal(key[0], (24, 32)) * (1 - big * 0.999)
+    rhs = jax.random.normal(key[1], (2, 32, 8))
+    g = jax.random.normal(key[2], (24, 8)) * (1 + big * 999)
+    # Each device's rows, each group's together: two runs of each group.
+    mine = jnp.array([
+        [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 20, 21],
+        [4, 5, 6, 7, 12, 13, 14, 15, 18, 19, 22, 23],
+    ])
+    # One device's: each group's rows of both devices together.
+    both = jnp.concatenate([mine[0, :8], mine[1, :8], mine[0, 8:], mine[1, 8:]])
+
+    def grads(lhs, rhs, g, sizes):
+      out, pull = jax.vjp(
+          lambda l, r: ragged_dot_qt.ragged_dot_qt(l, r, sizes, config),
+          lhs,
+          rhs,
+      )
+      return out, *pull(g)
+
+    def held(expected, found, rows):
+      for name, a, b in zip(("out", "dlhs"), expected, found):
+        self.assertLessEqual(_mae(a[rows], b), 1e-6, name)
+      self.assertLessEqual(_mae(expected[2], found[2]), 1e-6, "drhs")
+
+    expected = jax.jit(grads)(lhs, rhs, g, jnp.array([16, 8], jnp.int32))
+    stood = (lhs[both], rhs, g[both], jnp.array([16, 8], jnp.int32))
+    with ragged_dot_qt.rows_ordered_by(both):
+      held(expected, jax.jit(grads)(*stood), both)
+    self.assertGreater(_mae(expected[2], jax.jit(grads)(*stood)[2]), 1e-2)
+    if jax.device_count() < 2:
+      return
+
+    mesh = jax.sharding.Mesh(jax.devices()[:2], ("rows",))
+    spec = jax.sharding.PartitionSpec
+
+    def body(lhs, rhs, g, ordinals):
+      with ragged_dot_qt.rows_split_over(("rows",)):
+        with ragged_dot_qt.rows_ordered_by(ordinals[0]):
+          out, dlhs, drhs = grads(
+              lhs[0], rhs, g[0], jnp.array([8, 4], jnp.int32)
+          )
+      return out[None], dlhs[None], drhs
+
+    split = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(spec("rows"), spec(), spec("rows"), spec("rows")),
+            out_specs=(spec("rows"), spec("rows"), spec()),
+        )
+    )
+    out, dlhs, drhs = split(lhs[mine], rhs, g[mine], mine)
+    held(
+        expected,
+        (out.reshape(24, -1), dlhs.reshape(24, -1), drhs),
+        mine.ravel(),
+    )
+
+  @parameterized.named_parameters(
       dict(testcase_name="groups"),
       dict(testcase_name="tiles", drhs_tile_size=12),
       dict(testcase_name="tile_share", drhs_tile_size=0.75),

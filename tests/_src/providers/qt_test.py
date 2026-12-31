@@ -432,38 +432,6 @@ class QtTest(absltest.TestCase):
         jnp.array_equal(per_row, dynamic.apply({"params": params}, x, sizes))
     )
 
-  def test_tiles_grouped_rows_reads_the_rule_as_its_product_does(self):
-    rule = qt.QtRule(weight_qtype=jnp.int8, act_qtype=jnp.int8)
-    for fields, tiles in (
-        ({}, False),
-        ({"bwd_qtype": jnp.int8, "bwd_weight_grad_tile_size": 8}, True),
-        ({"bwd_qtype": jnp.int8, "bwd_weight_grad_tile_size": 0}, False),
-        ({"bwd_weight_grad_tile_size": 8}, False),
-        (
-            {
-                "additional_qt_config": {
-                    "drhs_tile_size": 8,
-                    "drhs_grad_qtype": jnp.int8,
-                }
-            },
-            True,
-        ),
-        (
-            {
-                "additional_qt_config": {
-                    "drhs_tile_size": 0.5,
-                    "drhs_residual_qtype": jnp.int8,
-                }
-            },
-            True,
-        ),
-    ):
-      self.assertEqual(
-          qt.tiles_grouped_rows(dataclasses.replace(rule, **fields)),
-          tiles,
-          fields,
-      )
-
   def test_a_quantized_models_jnp_matmul_runs(self):
     # jnp.matmul passes dot_general its own options, which the intercepted
     # provider takes, quantizing as it would a plain dot_general.

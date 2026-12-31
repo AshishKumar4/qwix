@@ -22,6 +22,7 @@ depend on which groups share the call.
 
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -64,6 +65,32 @@ def rows_split_over(axes: Sequence[str]) -> Iterator[None]:
     yield
 
 
+# Whether a grouped product's rows stand out of the order its tiles take them
+# (`rows_ordered_by`), which JAX keys its traces on, and their places in it,
+# read as the product traces.
+_ROWS_ORDERED = jax.make_user_context(False)
+_ORDINALS: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar(
+    'qwix_rows_ordinals', default=None
+)
+
+
+@contextlib.contextmanager
+def rows_ordered_by(ordinals: jax.Array) -> Iterator[None]:
+  """Within the block, a grouped product's rows, each group's together, need
+  not stand in the order its tiles take a group's rows: `ordinals` [M] are the
+  rows' places in that order, any integers ordering a group's rows, every
+  device's of one order under `rows_split_over`. A tile is every tile's rows of
+  a group in that order, wherever they stand; the product of a group's tiled
+  rows then takes each row with its tile's scale before the sum. The ordinals
+  are read as the product traces, as a value it closes over is."""
+  token = _ORDINALS.set(ordinals)
+  try:
+    with _ROWS_ORDERED(True):
+      yield
+  finally:
+    _ORDINALS.reset(token)
+
+
 class _Blocks(NamedTuple):
   """A grouped product's blocks of a device's rows, in row order: its groups,
   or the rows of each of a group's tiles it holds.
@@ -88,25 +115,44 @@ class _Blocks(NamedTuple):
   shared: int
 
 
-def _blocks(
+class _Places(NamedTuple):
+  """Where a grouped product's rows on one device stand among a group's tiles.
+
+  Attributes:
+    of: The group of each row, the groups' count for a row past them.
+    places: The tile of each row among every device's (`rows_split_over`), its
+      group where a group is one tile, `shared` for a row past the groups.
+    shared: How many tiles every device's rows may hold together.
+    count: How many runs of one tile a device's rows may hold where they stand
+      in their tiles' order, a bound known as the product traces.
+  """
+
+  of: jax.Array
+  places: jax.Array
+  shared: int
+  count: int
+
+
+def _places(
     group_sizes: jax.Array,
     rows: int,
     tile_size: int | float | None,
     over: tuple[str, ...],
-) -> _Blocks:
-  """The blocks of `rows` rows in `group_sizes`' groups: each group, or the
-  rows of each of its tiles, every `tile_size` rows of the group from its first
-  (a float: that share of the group's rows, at least one), a group's rows being
-  every device's along `over` (`rows_split_over`) in the devices' order."""
+    ordinals: jax.Array | None = None,
+) -> _Places:
+  """Each of `rows` rows' tile in `group_sizes`' groups: every `tile_size` rows
+  of a group from its first (a float: that share of the group's rows, at least
+  one), a group's rows being every device's along `over` (`rows_split_over`),
+  taken in their places by `ordinals` (`rows_ordered_by`), else as they stand,
+  each device's after those of the devices before it; each row's group where
+  there is no tile."""
   groups = len(group_sizes)
   ends = jnp.cumsum(group_sizes)
   starts = ends - group_sizes
   index = jnp.arange(rows)
   of = jnp.searchsorted(ends, index, side='right')
-  last = max(rows - 1, 0)
   if tile_size is None:
-    first = jnp.minimum(starts, last)
-    return _Blocks(of, groups, group_sizes, first, None, None, groups)
+    return _Places(of, of, groups, groups)
   devices = math.prod(jax.lax.axis_size(axis) for axis in over)
   whole, before = group_sizes, jnp.zeros_like(group_sizes)
   if over:
@@ -131,16 +177,60 @@ def _blocks(
   count = max(min(mine if over else shared, rows), 1)
   tiles = (whole + tile - 1) // tile
   row, own = jnp.minimum(of, groups - 1), of < groups
+  if ordinals is None:
+    rank = before[row] + index - starts[row]
+  else:
+    rank = _ranks(of, ordinals, whole, over)
   place = jnp.where(
-      own,
-      jnp.cumsum(tiles)[row]
-      - tiles[row]
-      + (before[row] + index - starts[row]) // tile[row],
-      shared,
+      own, jnp.cumsum(tiles)[row] - tiles[row] + rank // tile[row], shared
   )
+  return _Places(of, place, shared, count)
+
+
+def _ranks(
+    of: jax.Array,
+    ordinals: jax.Array,
+    whole: jax.Array,
+    over: tuple[str, ...],
+) -> jax.Array:
+  """Each row's place among its group's rows on every device along `over`,
+  ordered by `ordinals`: the rows' sorted by group, then ordinal, where each
+  group's start is its earlier groups' rows (`whole`, each group's)."""
+  groups_of, keys = of, ordinals
+  if over:
+    groups_of = jax.lax.all_gather(of, over, tiled=True)
+    keys = jax.lax.all_gather(ordinals, over, tiled=True)
+  order = jnp.lexsort((keys, groups_of))
+  position = jnp.zeros_like(order).at[order].set(jnp.arange(len(order)))
+  if over:
+    position = jax.lax.dynamic_slice_in_dim(
+        position, jax.lax.axis_index(over) * len(of), len(of)
+    )
+  first = jnp.cumsum(whole) - whole
+  return position - first[jnp.minimum(of, len(whole) - 1)]
+
+
+def _blocks(
+    group_sizes: jax.Array,
+    rows: int,
+    tile_size: int | float | None,
+    over: tuple[str, ...],
+) -> _Blocks:
+  """The blocks of `rows` rows standing in their tiles' order (`_places`):
+  each group, or each run of the rows of one of its tiles."""
+  groups = len(group_sizes)
+  placed = _places(group_sizes, rows, tile_size, over)
+  index = jnp.arange(rows)
+  last = max(rows - 1, 0)
+  if tile_size is None:
+    first = jnp.minimum(jnp.cumsum(group_sizes) - group_sizes, last)
+    return _Blocks(placed.of, groups, group_sizes, first, None, None, groups)
+  of, place, count = placed.of, placed.places, placed.count
   # A block: each run of rows of one tile.
   ids = jnp.where(
-      own, jnp.cumsum(jnp.append(True, place[1:] != place[:-1])) - 1, count
+      of < groups,
+      jnp.cumsum(jnp.append(True, place[1:] != place[:-1])) - 1,
+      count,
   )
   sizes = jax.ops.segment_sum(jnp.ones_like(of), ids, num_segments=count)
   filled = sizes > 0
@@ -155,9 +245,11 @@ def _blocks(
           filled, jax.ops.segment_max(of, ids, num_segments=count), groups
       ),
       tiles=jnp.where(
-          filled, jax.ops.segment_max(place, ids, num_segments=count), shared
+          filled,
+          jax.ops.segment_max(place, ids, num_segments=count),
+          placed.shared,
       ),
-      shared=shared,
+      shared=placed.shared,
   )
 
 
@@ -171,6 +263,7 @@ def _calibrate_rows(
     how: qarray.HowToQuantize,
     group_sizes: jax.Array,
     over: tuple[str, ...],
+    ordinals: jax.Array | None = None,
 ) -> dict[str, jax.Array]:
   """`qarray.calibrate`, a statistic over rows taken over each group's own.
 
@@ -179,6 +272,7 @@ def _calibrate_rows(
     how: How to quantize one group's rows.
     group_sizes: The number of rows of each group.
     over: The manual axes a group's rows are split over (`rows_split_over`).
+    ordinals: The rows' places in their tiles' order (`rows_ordered_by`).
 
   Returns:
     The statistics, one a row where they are taken over rows, alike for the
@@ -196,21 +290,18 @@ def _calibrate_rows(
   if _fixed(how):  # A constant range, no statistic of the rows.
     return calibration
   method = how.calibration_method.lower().split(',')[0]
-  blocks = _blocks(group_sizes, len(rows), how.tiled_axes.get(0), over)
+  placed = _places(
+      group_sizes, len(rows), how.tiled_axes.get(0), over, ordinals
+  )
 
   def gathered(reduce, across, statistic):
     # A last segment for the rows past the groups.
-    held = reduce(statistic, blocks.ids, num_segments=blocks.count + 1)
+    held = reduce(statistic, placed.places, num_segments=placed.shared + 1)
     # A group's rows on several devices: its statistic, or its tile's, theirs
     # together.
-    if over and blocks.tiles is None:
+    if over:
       held = across(held, over)
-    elif over:
-      place = jnp.append(blocks.tiles, blocks.shared)
-      held = across(
-          reduce(held, place, num_segments=blocks.shared + 1), over
-      )[place]
-    return held[blocks.ids]
+    return held[placed.places]
 
   if method == 'rms':
     total = gathered(
@@ -271,10 +362,10 @@ def _collected(
   """
   rows = len(next(iter(calibration.values())))
   groups = len(group_sizes)
-  blocks = _blocks(group_sizes, rows, None, over)
+  of = _places(group_sizes, rows, None, over).of
   sums = {
       name: jax.ops.segment_sum(
-          value.astype(jnp.float32), blocks.ids, num_segments=groups
+          value.astype(jnp.float32), of, num_segments=groups
       )
       for name, value in calibration.items()
   }
@@ -291,8 +382,8 @@ def _collected(
       name: jnp.where(ever, value / jnp.where(ever, seen, 1), stated[name])
       for name, value in averaged.items()
   }
-  group = jnp.minimum(blocks.ids, groups - 1)
-  own = (blocks.ids < groups)[:, None]
+  group = jnp.minimum(of, groups - 1)
+  own = (of < groups)[:, None]
   return {
       name: jnp.where(own, value[group], calibration[name]).astype(
           calibration[name].dtype
@@ -318,7 +409,7 @@ def _dequantized(array: qarray.MaybeQArray) -> jax.Array:
   return qarray.dequantize(array) if isinstance(array, qarray.QArray) else array
 
 
-def tile_of(tile_size: int | float | None) -> int | float | None:
+def _tile(tile_size: int | float | None) -> int | float | None:
   """A config's tile size, None for none: a zero tiles nothing, as
   `dot_general` reads it."""
   return tile_size or None
@@ -331,7 +422,7 @@ def _how(
     tile_size: int | float | None,
     calibration_method: str,
 ) -> qarray.HowToQuantize:
-  tile = tile_of(tile_size)
+  tile = _tile(tile_size)
   return qarray.HowToQuantize(
       qtype=qtype,
       channelwise_axes=channelwise_axes,
@@ -364,25 +455,28 @@ def _rows_product(
     over: tuple[str, ...],
     precision: jax.lax.PrecisionLike,
     preferred_element_type: jax.typing.DTypeLike | None,
+    ordinals: jax.Array | None = None,
 ) -> jax.Array:
   """Each group's rows of `y` [M, K] times its rows of `g` [M, N]: [G, K, N].
 
   Both scales run along the contracted rows, alike over the rows of a block.
-  Where both operands are codes of one kind, integers or floats, each block's
-  codes are contracted as they are and its sum takes the block's scales, the
-  blocks of a group then summed, as `dot_general` contracts a tiled axis.
-  Otherwise each value takes its scale before the sum, which XLA fuses into the
-  product.
+  Where both operands are codes of one kind, integers or floats, and the rows
+  stand in their tiles' order, each block's codes are contracted as they are
+  and its sum takes the block's scales, the blocks of a group then summed, as
+  `dot_general` contracts a tiled axis. Otherwise each value takes its scale
+  before the sum, which XLA fuses into the product.
 
   Args:
     y: The residual of the forward's rows.
     g: The cotangent of the forward's result.
     group_sizes: The number of rows of each group.
     tile_size: The rows of each block holding one scale of each operand, of
-      a group's (`tile_of`; None: the group).
+      a group's (`_tile`; None: the group).
     over: The manual axes a group's rows are split over (`rows_split_over`).
     precision: The precision of the product.
     preferred_element_type: The dtype the product returns in.
+    ordinals: The rows' places in their tiles' order, where they stand out of
+      it (`rows_ordered_by`).
 
   Returns:
     The product, each group's matrix.
@@ -393,6 +487,7 @@ def _rows_product(
       or g_coded is None
       or jnp.issubdtype(y_coded[0].dtype, jnp.integer)
       != jnp.issubdtype(g_coded[0].dtype, jnp.integer)
+      or (ordinals is not None and tile_size is not None)
   ):
     g = _dequantized(g)
     return ragged_dot.ragged_dot_general(
@@ -453,6 +548,7 @@ def ragged_dot_qt_fwd(
     lhs: jax.Array,
     rhs: jax.Array,
     group_sizes: jax.Array,
+    ordinals: jax.Array | None,
     lhs_calibration: dict[str, jax.Array] | None,
     rhs_calibration: dict[str, jax.Array] | None,
     config: RaggedDotQtConfig,
@@ -476,6 +572,7 @@ def ragged_dot_qt_fwd(
       lhs,
       rhs,
       group_sizes,
+      ordinals,
       lhs_calibration,
       rhs_calibration,
       config,
@@ -496,6 +593,7 @@ def ragged_dot_qt_bwd(
       lhs,
       rhs,
       group_sizes,
+      ordinals,
       lhs_calibration,
       rhs_calibration,
       config,
@@ -510,7 +608,7 @@ def ragged_dot_qt_bwd(
       # its group's.
       assert y.zero_point is None and y.qtype == y.qvalue.dtype
       groups = jnp.minimum(
-          _blocks(group_sizes, len(g), None, ()).ids, len(rhs_in) - 1
+          _places(group_sizes, len(g), None, ()).of, len(rhs_in) - 1
       )
       g_for_dlhs = g * y.scale[groups if len(y.scale) > 1 else 0 * groups, 0]
       y = y.qvalue
@@ -552,7 +650,7 @@ def ragged_dot_qt_bwd(
   ).astype(lhs_in.dtype)
 
   # drhs: [G, K, N] = lhs [M, K] @ g [M, N], contracted over a group's rows.
-  tile = tile_of(config.drhs_tile_size)
+  tile = _tile(config.drhs_tile_size)
   g_for_drhs, y = g, residual(config, lhs_in, lhs)
   if config.drhs_grad_qtype and numerics.should_quantize(g.dtype):
     if isinstance(y, qarray.QArray):
@@ -568,7 +666,7 @@ def ragged_dot_qt_bwd(
     )
     g_for_drhs = _quantize(
         g_for_drhs,
-        _calibrate_rows(g_for_drhs, how, group_sizes, over),
+        _calibrate_rows(g_for_drhs, how, group_sizes, over, ordinals),
         config.drhs_grad_qtype,
         config.drhs_stochastic_rounding_noise_fn,
     )
@@ -586,7 +684,7 @@ def ragged_dot_qt_bwd(
     )
     y = _quantize(
         y,
-        _calibrate_rows(y, how, group_sizes, over),
+        _calibrate_rows(y, how, group_sizes, over, ordinals),
         config.drhs_residual_qtype,
     )
   drhs = _rows_product(
@@ -597,6 +695,7 @@ def ragged_dot_qt_bwd(
       over,
       precision,
       preferred_element_type,
+      ordinals,
   ).astype(rhs_in.dtype)
 
   if not config.disable_gradient_clipping:
@@ -609,14 +708,15 @@ def ragged_dot_qt_bwd(
           drhs, rhs_in, rhs_calibration, config.rhs_calibration_method
       )
 
-  return dlhs, drhs, None, None, None, None
+  return dlhs, drhs, None, None, None, None, None
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9))
 def ragged_dot_qt_fwd_bwd(
     lhs: jax.Array,
     rhs: jax.Array,
     group_sizes: jax.Array,
+    ordinals: jax.Array | None,
     lhs_calibration: dict[str, jax.Array] | None,
     rhs_calibration: dict[str, jax.Array] | None,
     config: RaggedDotQtConfig,
@@ -629,6 +729,7 @@ def ragged_dot_qt_fwd_bwd(
       lhs,
       rhs,
       group_sizes,
+      ordinals,
       lhs_calibration,
       rhs_calibration,
       config,
@@ -675,8 +776,9 @@ def ragged_dot_qt(
   Returns:
     Each row times its group's matrix, [M, N].
   """
-  # Read as the product is traced: its backward, traced later, reads it so.
+  # Read as the product is traced: its backward, traced later, reads them so.
   over = _ROWS_SPLIT_OVER.value
+  ordinals = _ORDINALS.get() if _ROWS_ORDERED.value else None
   # Under a shard_map that checks how values vary over its manual axes, an
   # operand the same on every device the others vary over enters the product
   # varying over them too, as `jax.lax.ragged_dot`'s own do: its gradient, each
@@ -715,6 +817,7 @@ def ragged_dot_qt(
       lhs,
       rhs,
       group_sizes,
+      ordinals,
       lhs_calibration,
       rhs_calibration,
       config,
